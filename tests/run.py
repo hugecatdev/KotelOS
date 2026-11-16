@@ -1,5 +1,6 @@
 import argparse
 import base64
+import email.utils
 import gzip
 import hashlib
 import io
@@ -145,10 +146,20 @@ class Server(http.server.SimpleHTTPRequestHandler):
         "/cha/sub/s.css": ("h1 { color: red }", "text/css"),
     }
 
+    pwa_log = []  # коды ответов на переходы к /pwa/ (бандл --pwa)
+    pwa_down = False  # /pwa/ без ответа: сервер пропал
+
     def log_message(self, *args):
         pass
 
+    def log_request(self, code="-", size="-"):
+        if self.path.split("?")[0] == "/pwa/":
+            Server.pwa_log.append(int(code))
+
     def do_GET(self):
+        if Server.pwa_down and self.path.startswith("/pwa/"):
+            self.close_connection = True
+            return
         if self.path.startswith("/cha/"):
             Server.cha_log.append((self.path, dict(self.headers)))
             if self.path == "/cha/start":
@@ -432,6 +443,7 @@ def main():
     for args in (["-o", www + "/t.html", "-n", "test"] + worker + PKGS,
                  ["-o", www + "/snap.html", "-n", "snap", "fun", "--snap", "--version", "t1"] + worker,
                  ["-o", www + "/vga.html", "-n", "vga", "--vga", "doom", "xorg", "xclip"] + worker,
+                 ["-o", www + "/pwa/index.html", "-n", "pwa", "--pwa", "fun"] + worker,
                  ["-o", www + "/e.html", "-n", "embed", "--embed", "--vga", "--file", tmp + "/app.py:/root/app.py",
                   "--file", tmp + "/xinitrc:/root/.xinitrc", "micropython", "python-tkinter", "xorg", "kt-xwm", "xeyes", "xcalc"] + worker):
         r = subprocess.run([sys.executable, "bundle.py"] + args, capture_output=True, text=True)
@@ -1630,6 +1642,50 @@ def main():
         assert "version: t1" in s.ok("kt info"), "в kt info нет версии"
         return "восстановление %.1f с, пояс %s" % (t, tz)
 
+    def pwa():
+        # сборка сайта (--pwa): ставится приложением; со второго захода страница в Cache Storage, дальше переход -
+        # условный запрос (304 - копия, 200 - новая копия), сервер пропал - копия
+        url, log = base + "pwa/", Server.pwa_log
+        s.open(url)
+        assert s.c.call("Page.getAppManifest")["errors"] == [], "ошибки в manifest"
+        bad = s.c.call("Page.getInstallabilityErrors")["installabilityErrors"]
+        assert not bad, "не ставится: %s" % bad
+        app = s.c.call("Page.getAppId").get("appId")
+        assert app == url, "id приложения %s: у каждой сборки сайта свой - её папка" % app
+        page = os.path.join(www, "pwa/index.html")
+        copy = "caches.match(new URL('./', location.href).href).then((r) => r && r.headers.get('Last-Modified'))"
+
+        def wait(expr, what):
+            t = time.time()
+            while not s.ev(expr):
+                assert time.time() - t < 20, what
+                time.sleep(0.2)
+
+        def go():
+            log.clear()
+            s.c.call("Page.navigate", url=url)
+            time.sleep(0.5)
+            return s.wait_ready()
+
+        wait("!!navigator.serviceWorker.controller", "service worker не встал")
+        go()
+        wait(copy, "нет копии страницы")
+        t = go()
+        assert log == [304], "переход при копии: %s, ждали один 304" % log
+        st = os.stat(page)
+        os.utime(page, (st.st_atime, st.st_mtime + 60))  # новая сборка на сервере
+        go()
+        assert log == [200], "новая сборка: %s" % log
+        assert s.ev(copy) == email.utils.formatdate(st.st_mtime + 60, usegmt=True), "копия не обновилась"
+        Server.pwa_down = True
+        try:
+            t2 = go()
+            assert log == [], log
+        finally:
+            Server.pwa_down = False
+        assert "offline: да" in s.ok("kt info"), "kt info: копии нет"
+        return "из копии %.1f с, без сервера %.1f с" % (t, t2)
+
     tests = [
         ("загрузка", boot), ("видеопамять пустая", vga_clean), ("без экрана", no_screen), ("память бандла", bundle_memory), ("один агент", one_agent), ("чистый терминал", clean_screen),
         ("kt js", kt_js), ("kt js из фона", kt_js_background), ("kt в X без консолей", kt_list_x), ("задержки", latency),
@@ -1645,7 +1701,7 @@ def main():
         ("чистый терминал после восстановления", clean_screen), ("kill kt-netd и агента", kill_server),
         ("один агент после kill", one_agent), ("повтор сегмента TCP", tcp_resend), ("снимки и коды выхода", snap_rules), ("kt reset", reset),
         ("Ctrl+Alt+End при мёртвом агенте", secret_reset), ("CTRL ALT END кнопками", secret_reset_keys), ("экран и doom", screen_doom), ("X на экране", screen_x), ("буфер обмена X", screen_clip), ("встраивание", embed), ("встраивание X", embed_x), ("бандл со снимком", snap_bundle),
-        ("память бандла со снимком", bundle_memory),
+        ("память бандла со снимком", bundle_memory), ("приложение и запуск без сети", pwa),
     ]
     try:
         for name, fn in tests:

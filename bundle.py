@@ -22,6 +22,7 @@ V86 = "vendor/v86"  # libv86.js, v86.wasm и BIOS из проекта v86 (scrip
 v86_dir = V86  # откуда их брать на самом деле: --v86
 REPO = "site/repo"
 PAGE = "page.html"
+ICON = "config/icon.png"  # значок приложения (--pwa), scripts/icon.py
 CACHE = ".cache/cdn"
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 DEFAULT = ["fun", "nano", "htop", "minipython", "lua5.4", "pyzygote",
@@ -298,6 +299,42 @@ def nodata(d):
     return d and {k: v for k, v in d.items() if k != "data"}
 
 
+def title(bundle):
+    """заголовок вкладки и имя приложения: --title, иначе KotelOS и имя бандла"""
+    return bundle.get("title") or ("KotelOS" if bundle["name"] == "kotelos" else "KotelOS " + bundle["name"])
+
+
+def png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    if head[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def put(path, data):
+    """файл рядом с бандлом целиком или никак: сайт может раздаваться прямо сейчас"""
+    with open(path + ".tmp", "wb") as f:
+        f.write(data)
+    os.replace(path + ".tmp", path)
+
+
+def pwa_files(where, bundle, icon):
+    """--pwa: рядом с бандлом (index.html папки) - описание приложения, service worker и значок"""
+    name = title(bundle)
+    # без id: он - start_url, у каждой сборки своя папка (относительный id считается от корня сайта, и все
+    # сборки на github.io/<репозиторий>/ стали бы одним приложением)
+    manifest = {
+        "start_url": "./", "scope": "./", "name": name, "short_name": name, "lang": "ru",
+        "display": "standalone", "background_color": "#000000", "theme_color": "#000000",
+        # один значок на оба случая: рисунок в безопасной зоне, фон до краёв (scripts/icon.py)
+        "icons": [{"src": "icon.png", "sizes": "512x512", "type": "image/png", "purpose": p} for p in ("any", "maskable")],
+    }
+    put(os.path.join(where, "manifest.webmanifest"), json.dumps(manifest, ensure_ascii=False, indent=1).encode())
+    put(os.path.join(where, "sw.js"), terser(open("sw.js").read()).encode())
+    put(os.path.join(where, "icon.png"), open(icon, "rb").read())
+
+
 def assemble(html, bundle, minify):
     parts = dict(bundle["files"], **({"state": bundle["state"]} if bundle["state"] else {}))
     blocks = "".join('<script type="application/base64" id="kt-%s">%s</script>' % (k, v["data"]) for k, v in parts.items())
@@ -307,10 +344,8 @@ def assemble(html, bundle, minify):
     j = html.index("</script>", i)
     main = html[i + 8:j]
     html = html[:i] + blocks + script(data) + script(terser(main) if minify else main) + html[j + 9:]
-    if bundle.get("title"):
-        html = html.replace("<title>KotelOS</title>", "<title>%s</title>" % html_escape(bundle["title"]))
-    elif bundle["name"] != "kotelos":
-        html = html.replace("<title>KotelOS</title>", "<title>KotelOS %s</title>" % bundle["name"])
+    if title(bundle) != "KotelOS":
+        html = html.replace("<title>KotelOS</title>", "<title>%s</title>" % html_escape(title(bundle)))
     if minify:
         html = re.sub(r"<style>\n(.*?)</style>", lambda m: "<style>" + re.sub(r"\s*\n\s*", "", m.group(1)) + "</style>", html, flags=re.S)
         html = re.sub(r">\n\s*<", "><", html)
@@ -463,6 +498,11 @@ def options(argv=None):
                          "мёртвые библиотеки, демо; из списков kt pkg они вычеркнуты")
     ap.add_argument("--version", help="метка бандла: видна в kt info")
     ap.add_argument("--title", help="имя системы на странице вместо KotelOS: заголовок вкладки, строка загрузки")
+    ap.add_argument("--pwa", action="store_true",
+                    help="сборка сайта (-o ПАПКА/index.html): ставится приложением и открывается без сети; рядом - "
+                         "manifest.webmanifest, sw.js и icon.png")
+    ap.add_argument("--icon", metavar="PNG", help="значок приложения для --pwa: PNG 512x512, рисунок - в круге 80%% "
+                                                  "(по умолчанию " + ICON + ")")
     ap.add_argument("--kernel", metavar="ФАЙЛ", help="ядро (по умолчанию %s/bzImage): частное, для пробы" % IMG)
     ap.add_argument("--no-3d", action="store_true",
                     help="без 3D: бандл с --vga без virtio-gpu и virglrenderer (иначе программы OpenGL рисуют "
@@ -476,6 +516,11 @@ def options(argv=None):
     a = ap.parse_args(argv)
     if a.bare:
         a.packages = []
+    if a.icon and not a.pwa:
+        sys.exit("--icon - значок приложения, только с --pwa")
+    a.icon = a.icon or ICON
+    if a.pwa and png_size(a.icon) != (512, 512):
+        sys.exit("--icon %s: нужен PNG 512x512" % a.icon)
     for v in (a.name, a.version or "0"):
         if not re.fullmatch(r"[\w.-]{1,32}", v):
             sys.exit("имя и метка: буквы, цифры, . _ -")
@@ -525,7 +570,7 @@ def main():
     if "kt-share" in names:  # страница сразу берёт свой исходник для kt share (см. SOURCE в page.html)
         bundle["share"] = True
     # функции бандла: блоки страницы /* #if имя */ без них вырезаются
-    have = {x for x in ("vga", "virgl", "virtio_gpu", "embed") if getattr(a, x)}
+    have = {x for x in ("vga", "virgl", "virtio_gpu", "embed", "pwa") if getattr(a, x)}
     if a.virgl or a.virtio_gpu or gpu3d:
         have.add("virgl_module")
     if a.virtio_gpu or gpu3d:
@@ -547,6 +592,8 @@ def main():
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     with open(a.out, "w") as f:
         f.write(assemble(page, bundle, True))
+    if a.pwa:
+        pwa_files(os.path.dirname(a.out) or ".", bundle, a.icon)
     what = ["снимок %.1f МБ" % (len(bundle["state"]["data"]) * 3 / 4 / 1048576)] if snap else []
     if "bzimage" in bundle["files"]:
         what.append("ядро")

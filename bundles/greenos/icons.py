@@ -2,6 +2,8 @@
 """Значки GreenOS -> fs/usr/share/greenos/:
 - свой только логотип: четыре ровных квадрата (кнопка «Пуск» - icons/greenos.png, ровно в размер значка
   на панели JWM, чтобы не размывался; окно «О системе» - logo.png);
+- значок установленного приложения (bundle.py --icon, не в машине) - icon.png рядом: квадраты на белом,
+  как кнопка «Пуск» на панели, целиком в круге 80% - безопасной зоне Android (лаунчер режет значок кругом);
 - остальное - оригинальные значки MATE (пакет mate-icon-theme Alpine): тема Menta (зелёные папки), чего
   в ней нет - из mate, как и в самой теме; готовые PNG 48x48. Это значки программ без своего значка,
   разделов и пунктов меню, панели и рабочего стола. Родные значки программ (xterm, feh) меню берёт прямо
@@ -67,6 +69,14 @@ def squares(size, gap):
     return im
 
 
+def app_icon(size=512):
+    """квадраты (их диагональ - 80% значка) по центру белого квадрата"""
+    im = Image.new("RGB", (size, size), (255, 255, 255))
+    sq = squares(round(size * 0.8 / 2 ** 0.5), round(size * 0.035))
+    im.paste(sq, ((size - sq.width) // 2, (size - sq.height) // 2), sq)
+    return im
+
+
 def mate():
     sys.path.insert(0, os.path.join(HERE, "../.."))
     import alpine
@@ -99,5 +109,6 @@ if __name__ == "__main__":
     os.makedirs(os.path.join(OUT, "icons"), exist_ok=True)
     squares(TRAY_ICON, 2).save(os.path.join(OUT, "icons/greenos.png"), optimize=True)
     squares(96, 6).save(os.path.join(OUT, "logo.png"), optimize=True)
+    app_icon().save(os.path.join(HERE, "icon.png"), optimize=True)
     mate()
     print("значки ->", OUT)

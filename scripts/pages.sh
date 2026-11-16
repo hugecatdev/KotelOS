@@ -3,9 +3,10 @@
 # копила бы в репозитории сотни МБ бинарников) и push --force.
 #   scripts/pages.sh [REMOTE]     # по умолчанию origin; сначала ./release.py
 #   scripts/pages.sh -n           # только собрать build/pages, без отправки
-# В ветке: сборки из bundles/*.txt (site/ИМЯ/), репозиторий пакетов (site/repo/), index.html - переход на
-# сборку ROOT (по умолчанию python), .nojekyll (Jekyll не трогает файлы). Сборки ищут пакеты по ../repo
-# (release.py), поэтому сайт работает и как https://<пользователь>.github.io/<репозиторий>/.
+# В ветке: сборки из bundles/*.txt (site/ИМЯ/: index.html и файлы приложения - manifest.webmanifest, sw.js,
+# icon.png), репозиторий пакетов (site/repo/), index.html - переход на сборку ROOT (по умолчанию python),
+# .nojekyll (Jekyll не трогает файлы). Сборки ищут пакеты по ../repo (release.py), поэтому сайт работает и
+# как https://<пользователь>.github.io/<репозиторий>/.
 # На GitHub один раз: Settings -> Pages -> Deploy from a branch -> gh-pages, / (root).
 # Пределы GitHub: файл до 100 МБ (от 50 - предупреждение), сайт до 1 ГБ.
 set -e
@@ -23,7 +24,11 @@ for f in bundles/*.txt; do
   n=$(basename "$f" .txt)
   if [ -f "site/$n/index.html" ]; then
     mkdir "$out/$n"
-    cp -l "site/$n/index.html" "$out/$n/" 2>/dev/null || cp "site/$n/index.html" "$out/$n/"
+    # бандл и файлы приложения рядом (bundle.py --pwa), без недописанных .tmp
+    for x in "site/$n"/*; do
+      case $x in *.tmp) continue ;; esac
+      cp -l "$x" "$out/$n/" 2>/dev/null || cp "$x" "$out/$n/"
+    done
   else
     echo "pages: нет site/$n/index.html, пропускаю" >&2
   fi

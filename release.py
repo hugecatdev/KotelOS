@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Собрать бандлы сайта по описаниям bundles/ИМЯ.txt в site/ИМЯ/index.html. Описание можно дать и путём
-(./release.py свой/путь/имя.txt) - свои сборки вне bundles/*.txt: scripts/pages.sh их не выкладывает."""
+"""Собрать бандлы сайта по описаниям bundles/ИМЯ.txt в site/ИМЯ/index.html, рядом - файлы приложения (--pwa).
+Описание можно дать и путём (./release.py свой/путь/имя.txt) - свои сборки вне bundles/*.txt: scripts/pages.sh
+их не выкладывает."""
 import argparse
 import glob
 import os
@@ -35,6 +36,9 @@ def main():
         # для github.io/<репозиторий>/, где /repo указал бы мимо
         if not any(x.startswith("pkg.repo=") for x in args):
             args += ["--cfg", "pkg.repo=../repo"]
+        # сборки сайта ставятся приложением и открываются без сети: рядом с index.html - manifest, sw.js, значок
+        if "--pwa" not in args:
+            args.append("--pwa")
         out = os.path.join(SITE, name, "index.html")
         tmp = out + ".tmp"
         # сайт может раздаваться прямо сейчас: старый бандл заменяется только готовым новым

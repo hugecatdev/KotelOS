@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, interactive-widget=resizes-content">
 <title>KotelOS</title>
+<!-- #if pwa -->
+<!-- bundle.py --pwa: сборка сайта ставится приложением; файлы - рядом со страницей -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<!-- #endif -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css">
 <!-- #if embed -->
 <!-- bundle.py --embed: внутри iframe (embed.js на сайте) страница - только окна tk поверх сайта, открытая
@@ -358,6 +363,12 @@
       const rest = location.search.slice(1).split("&").filter((p) => p && p.split("=")[0] !== "boot").join("&");
       history.replaceState(null, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
     }
+    /* #if pwa */
+    // запуск без сети: копию страницы держит service worker (sw.js рядом). Без него (file://, копия kt share
+    // на другом сайте) не ставится
+    const pwa = /^https?:$/.test(location.protocol) && "serviceWorker" in navigator
+      ? navigator.serviceWorker.register("sw.js").catch(() => null) : Promise.resolve(null);
+    /* #endif */
 
     function detectBrowser() {
       const ua = navigator.userAgent;
@@ -1295,6 +1306,15 @@
       notes.push(store.get("kt.note"));
       store.set("kt.note", "");
     }
+    // сохранения - в хранилище сайта, а его браузер стирает целиком, когда мало места, если сайт не просил
+    // оставить. Просьба - при первом сохранении: Chrome решает сам (установленному приложению даёт), Firefox
+    // спросит один раз
+    let persistAsked = false;
+    function keepStorage() {
+      if (persistAsked || !navigator.storage || !navigator.storage.persist) return;
+      persistAsked = true;
+      navigator.storage.persisted().then((yes) => yes || navigator.storage.persist()).catch(() => {});
+    }
     async function saveState(id, name) {
       if (!emulator) return status(id, false, "машина ещё не запущена");
       if (saving) return status(id, false, "уже сохраняю");
@@ -1311,6 +1331,7 @@
           created: Date.now(), build: build && build.build, bundle: NAME, revs, keys,
         });
         diskGC();
+        keepStorage();
         lastSave = Date.now();
         if (!name) keepSave = false;
         let note = "";
@@ -1387,6 +1408,13 @@
         s ? `save: ${when(s.created)}, ${mb(s.blob.size)}` : "save: нет",
       ];
       if (s && build && s.build && s.build !== build.build) lines.push("save-image: старый, kt reset - загрузиться на новом");
+      const kept = navigator.storage && navigator.storage.persisted && await navigator.storage.persisted().catch(() => false);
+      lines.push(`storage: ${kept ? "постоянное" : "браузер может стереть, когда мало места"}`);
+      /* #if pwa */
+      const reg = await pwa, copy = reg && await caches.match(reg.scope).catch(() => null);
+      const at = copy && Date.parse(copy.headers.get("Last-Modified"));
+      lines.push(`offline: ${copy ? "да" + (at ? ", страница от " + when(at) : "") : reg ? "нет, копия страницы - со следующего захода" : "нет"}`);
+      /* #endif */
       return lines.join("\n");
     }
 
