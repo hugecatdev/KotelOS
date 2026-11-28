@@ -79,7 +79,7 @@ scripts/build-kernel.sh из config/kernel-hot.txt, раскладку счит�
 +		__noinstr_text_start = .;
 +#include "v86-hot.lds.h"
 +		ALIGN_FUNCTION();
-+		*(.entry.text)
++		*(.entry.text .entry.text.*)
 +		*(.noinstr.text)
 +		__cpuidle_text_start = .;
 +		*(.cpuidle.text)

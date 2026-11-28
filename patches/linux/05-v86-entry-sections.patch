@@ -1,0 +1,64 @@
+Вход sysenter и путь возврата из ядра - своими секциями
+
+Весь entry_32.S лежал одной секцией .entry.text (3.7 КБ, две страницы), и вход sysenter был на
+другой странице, чем C-часть системного вызова (do_SYSENTER_32 ...): вызов туда и возврат - два
+выхода из JIT v86 на каждый системный вызов. entry_SYSENTER_32 (с границами одношаговой области -
+их проверяет traps.c) теперь в .entry.text.sysenter, а entry_INT80_32 и handle_exception с общим
+путём возврата из исключений и прерываний - в .entry.text.ret. Раскладка текста ядра
+(patches/linux/03, config/kernel-hot.txt) кладёт их к тем, кого они зовут; заглушки исключений и
+прерываний с границами __irqentry_text_* остаются в .entry.text.
+
+--- a/arch/x86/entry/entry_32.S
++++ b/arch/x86/entry/entry_32.S
+@@ -762,6 +762,11 @@
+ SYM_CODE_END(ret_from_fork_asm)
+ .popsection
+ 
++/*
++ * v86: вход sysenter и общий путь исключений и возврата - своими секциями: раскладка текста ядра
++ * (config/kernel-hot.txt) кладёт их на одну страницу с C-частью входа, без выходов из JIT
++ */
++.pushsection .entry.text.sysenter, "ax"
+ SYM_ENTRY(__begin_SYSENTER_singlestep_region, SYM_L_GLOBAL, SYM_A_NONE)
+ /*
+  * All code from here through __end_SYSENTER_singlestep_region is subject
+@@ -926,6 +931,7 @@
+ 	jmp	.Lsysenter_flags_fixed
+ SYM_ENTRY(__end_SYSENTER_singlestep_region, SYM_L_GLOBAL, SYM_A_NONE)
+ SYM_FUNC_END(entry_SYSENTER_32)
++.popsection
+ 
+ /*
+  * 32-bit legacy system call entry.
+@@ -955,6 +961,7 @@
+  * edi  arg5
+  * ebp  arg6
+  */
++.pushsection .entry.text.ret, "ax"
+ SYM_FUNC_START(entry_INT80_32)
+ 	ASM_CLAC
+ 	pushl	%eax			/* pt_regs->orig_ax */
+@@ -1006,6 +1013,7 @@
+ 
+ 	_ASM_EXTABLE(.Lirq_return, .Lasm_iret_error)
+ SYM_FUNC_END(entry_INT80_32)
++.popsection
+ 
+ .macro FIXUP_ESPFIX_STACK
+ /*
+@@ -1054,6 +1062,7 @@
+ #endif
+ .endm
+ 
++.pushsection .entry.text.ret, "ax"
+ SYM_CODE_START_LOCAL_NOALIGN(handle_exception)
+ 	/* the function address is in %gs's slot on the stack */
+ 	SAVE_ALL switch_stacks=1 skip_gs=1 unwind_espfix=1
+@@ -1092,6 +1101,7 @@
+ 	movl	%esp, %eax
+ 	jmp	restore_all_switch_stack
+ SYM_CODE_END(handle_exception)
++.popsection
+ 
+ SYM_CODE_START(asm_exc_double_fault)
+ 1:

@@ -148,6 +148,11 @@ WHOLE = (".text", ".entry.text", ".noinstr.text", ".spinlock.text")
 FIXED = (".sched.text", ".cpuidle.text")
 
 
+def whole(sec):
+    """секция идёт из объекта целиком (вход в ядро разбит на .entry.text.* - patches/linux/05)"""
+    return sec in WHOLE or sec.startswith(".entry.text.")
+
+
 def objtab(tree):
     """по объектам vmlinux.a и библиотек ядра (lib.a): имя символа -> (объект, секция), размеры секций
     (с выравниванием)"""
@@ -159,10 +164,10 @@ def objtab(tree):
         h = subprocess.run(["objdump", "-h", "-t", m], cwd=tree, capture_output=True, text=True).stdout
         for line in h.splitlines():
             f = line.split()
-            if len(f) == 7 and f[0].isdigit() and f[1] in WHOLE + FIXED:
+            if len(f) == 7 and f[0].isdigit() and (whole(f[1]) or f[1] in FIXED):
                 al = 1 << int(f[6].split("**")[1])
                 secsize[m + ":" + f[1]] = (int(f[2], 16) + al - 1) // al * al
-            elif len(f) >= 5 and f[-3] in WHOLE + FIXED and f[-1] not in where:
+            elif len(f) >= 5 and (whole(f[-3]) or f[-3] in FIXED) and f[-1] not in where:
                 where[f[-1]] = (m, f[-3])
     return where, secsize
 
