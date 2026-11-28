@@ -35,6 +35,15 @@ for f in config/kernel.fragment $EXTRA_FRAGMENT; do
   cat $f >> $SRC/.config
 done
 $K olddefconfig > /dev/null
+# горячий код ядра страницами в начале текста (patches/linux/03-v86-hot-text.patch): раскладка -
+# config/kernel-hot.txt (tests/kprof.py): «-» - новая страница, «объект:секция» - секция объекта
+# из архивов ядра (вход в ядро, noinstr, asm), иначе - функция (секция .text.имя).
+# KERNEL_HOT=файл - другая раскладка, KERNEL_HOT=/dev/null - без неё. Файл переписывается, только
+# если изменился: иначе ядро каждый раз перелинковывается
+HOT=$SRC/arch/x86/kernel/v86-hot.lds.h
+sed -n -e '/^#/d' -e 's/^-$/\t\t. = ALIGN(0x1000);/p;t' -e 's/^\([^:]*\):\(.*\)$/\t\t*.a:*\1(\2)/p;t' \
+  -e 's/.*/\t\t*(.text.&)/p' "${KERNEL_HOT:-config/kernel-hot.txt}" > $HOT.new
+if cmp -s $HOT.new $HOT; then rm $HOT.new; else mv $HOT.new $HOT; fi
 $K -j"$(nproc)" bzImage > $CACHE/kernel-build.log 2>&1 || { tail -30 $CACHE/kernel-build.log; exit 1; }
 
 mkdir -p "$(dirname "$OUT")"

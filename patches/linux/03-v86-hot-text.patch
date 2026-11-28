@@ -1,0 +1,107 @@
+Раскладка текста ядра под JIT v86
+
+JIT v86 компилирует код постранично: вызов или возврат на другую 4К-страницу - выход из
+скомпилированного кода в главный цикл (на один getppid их было ~41, 72% - call/ret между
+страницами ядра). Функции собираются каждая в своей секции (-ffunction-sections, только x86_32),
+а в начале текста страницами идут горячие функции и секции из объектов (вход в ядро, noinstr, asm)
+так, чтобы частые вызовы оставались внутри страницы: arch/x86/kernel/v86-hot.lds.h пишет
+scripts/build-kernel.sh из config/kernel-hot.txt, раскладку считает tests/kprof.py. Горячий список
+стоит до TEXT_TEXT: секцию забирает первое подходящее правило скрипта.
+
+--- a/arch/x86/Makefile
++++ b/arch/x86/Makefile
+@@ -95,6 +95,9 @@
+ 
+         KBUILD_CFLAGS += -msoft-float -mregparm=3 -freg-struct-return
+ 
++        # v86: каждая функция в своей секции - горячие кладутся рядом (vmlinux.lds.S, v86-hot.lds.h)
++        KBUILD_CFLAGS_KERNEL += -ffunction-sections
++
+         # Never want PIC in a 32-bit kernel, prevent breakage with GCC built
+         # with nonstandard options
+         KBUILD_CFLAGS += -fno-pic
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -103,6 +103,14 @@
+ #define RODATA_MAIN .rodata .rodata.[0-9a-zA-Z_]* .rodata..L*
+ #define BSS_MAIN .bss .bss.[0-9a-zA-Z_]* .bss..compoundliteral*
+ #define SBSS_MAIN .sbss .sbss.[0-9a-zA-Z_]*
++#elif defined(CONFIG_X86_32)
++/* v86: функции в своих секциях (-ffunction-sections), горячие - в начале текста */
++#define TEXT_MAIN .text .text.[0-9a-zA-Z_]*
++#define DATA_MAIN .data
++#define SDATA_MAIN .sdata
++#define RODATA_MAIN .rodata
++#define BSS_MAIN .bss
++#define SBSS_MAIN .sbss
+ #else
+ #define TEXT_MAIN .text
+ #define DATA_MAIN .data
+@@ -562,13 +570,20 @@
+  * code elimination is enabled, so these sections should be converted
+  * to use ".." first.
+  */
++/* v86: на x86_32 noinstr стоит в начале текста рядом с входом в ядро (arch/x86/kernel/vmlinux.lds.S) */
++#ifdef CONFIG_X86_32
++#define TEXT_NOINSTR
++#else
++#define TEXT_NOINSTR NOINSTR_TEXT
++#endif
++
+ #define TEXT_TEXT							\
+ 		ALIGN_FUNCTION();					\
+ 		*(.text.hot .text.hot.*)				\
+ 		*(TEXT_MAIN .text.fixup)				\
+ 		*(.text.unlikely .text.unlikely.*)			\
+ 		*(.text.unknown .text.unknown.*)			\
+-		NOINSTR_TEXT						\
++		TEXT_NOINSTR						\
+ 		*(.ref.text)						\
+ 		*(.text.asan.* .text.tsan.*)				\
+ 	MEM_KEEP(init.text*)						\
+--- a/arch/x86/kernel/vmlinux.lds.S
++++ b/arch/x86/kernel/vmlinux.lds.S
+@@ -127,8 +127,33 @@
+ 		_stext = .;
+ 		/* bootstrapping code */
+ 		HEAD_TEXT
++#ifdef CONFIG_X86_32
++		/*
++		 * v86: JIT компилирует код постранично, вызов на другую страницу - выход
++		 * из скомпилированного кода. Горячие функции и секции входа в ядро, noinstr
++		 * и asm из объектов (v86-hot.lds.h из config/kernel-hot.txt, scripts/build-kernel.sh)
++		 * идут страницами так, чтобы частые вызовы оставались внутри страницы. Список -
++		 * до TEXT_TEXT: секцию забирает первое подходящее правило. Границы входа и noinstr
++		 * охватывают весь горячий кусок: их читают только kprobes, PTI и unwinder по
++		 * указателям кадров, в ядре v86img они выключены. Границы cpuidle и sched - точные.
++		 */
++		__entry_text_start = .;
++		__noinstr_text_start = .;
++#include "v86-hot.lds.h"
++		ALIGN_FUNCTION();
++		*(.entry.text)
++		*(.noinstr.text)
++		__cpuidle_text_start = .;
++		*(.cpuidle.text)
++		__cpuidle_text_end = .;
++		__noinstr_text_end = .;
++		__entry_text_end = .;
++		SCHED_TEXT
++		TEXT_TEXT
++#else
+ 		TEXT_TEXT
+ 		SCHED_TEXT
++#endif
+ 		LOCK_TEXT
+ 		KPROBES_TEXT
+ 		SOFTIRQENTRY_TEXT
+@@ -140,7 +165,9 @@
+ 
+ 		ALIGN_ENTRY_TEXT_BEGIN
+ 		*(.text..__x86.rethunk_untrain)
++#ifndef CONFIG_X86_32
+ 		ENTRY_TEXT
++#endif
+ 
+ #ifdef CONFIG_CPU_SRSO
+ 		/*

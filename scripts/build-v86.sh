@@ -10,7 +10,11 @@ REV=${REV:-315b2b0b758703ef0e6cc7b4088d6068f83f3c20}  # master 2026-10-30
 RUST=1.99.1
 CLOSURE_VER=v20210601  # Makefile v86: новее не брать, google/closure-compiler#3972
 CACHE=.cache
-SRC=$CACHE/v86-$REV
+# V86_DIR=каталог - где распаковать и собрать исходники (по умолчанию .cache): частная сборка,
+# не трогая общее дерево (оно стирается перед сборкой). EXTRA_PATCHES="файлы" - ещё патчи поверх
+# patches/v86, например patches/v86-experiments/kprof-sampler.patch (выборки для tests/kprof.py)
+V86_DIR=${V86_DIR:-$CACHE}
+SRC=$V86_DIR/v86-$REV
 OUT=${OUT:-vendor/v86}
 # устройства по выбору (patches/v86/06): floppy ide sound virtio 9p parallel acpi modem multiboot
 # virtio_gpu, all - все; по умолчанию virtio_gpu (3D для программ OpenGL, patches/v86/10), 9p (диск
@@ -38,9 +42,13 @@ JAR=$CACHE/closure-compiler-$CLOSURE_VER.jar
 
 rm -rf $SRC
 [ -f $CACHE/v86-$REV.tar.gz ] || curl -fsSL https://github.com/copy/v86/archive/$REV.tar.gz -o $CACHE/v86-$REV.tar.gz
-tar -xzf $CACHE/v86-$REV.tar.gz -C $CACHE
+mkdir -p $V86_DIR
+tar -xzf $CACHE/v86-$REV.tar.gz -C $V86_DIR
 for p in patches/v86/*.patch; do
   if [ -f "$p" ]; then patch -s -d $SRC -p1 < "$p"; fi
+done
+for p in $EXTRA_PATCHES; do
+  patch -s -d $SRC -p1 < "$p"
 done
 python3 cond.py "$DEVICES" $SRC/src/*.js $SRC/src/browser/*.js $SRC/lib/*.js
 mkdir -p $SRC/closure-compiler

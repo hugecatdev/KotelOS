@@ -1,0 +1,60 @@
+Вход в ядро без лишней загрузки сегментных регистров
+
+В v86 запись в сегментный регистр (mov в %ds/%es/%fs) - выход из скомпилированного кода JIT в
+интерпретатор. SAVE_ALL на каждом системном вызове, прерывании и исключении грузил %fs, %ds и %es,
+выход через sysexit - %fs, хотя значения почти всегда те же (__KERNEL_PERCPU и __USER_DS): ~4 выхода из JIT
+на системный вызов. Теперь регистр грузится, только если значение другое; чтение сегментного регистра
+JIT компилирует. На железе разница - пара сравнений. Выход через iret (RESTORE_REGS) - как был: там
+все регистры уже восстановлены, свободного для сравнения нет.
+
+--- a/arch/x86/entry/entry_32.S
++++ b/arch/x86/entry/entry_32.S
+@@ -210,8 +210,16 @@
+ 	pushl	%fs
+ 
+ 	pushl	%eax
++	/*
++	 * v86: загрузка сегментного регистра - выход из скомпилированного кода JIT;
++	 * здесь и ниже грузим, только если значение другое (обычно оно то же)
++	 */
++	movl	%fs, %eax
++	cmpw	$(__KERNEL_PERCPU), %ax
++	je	.Lfs_ok_\@
+ 	movl	$(__KERNEL_PERCPU), %eax
+ 	movl	%eax, %fs
++.Lfs_ok_\@:
+ .if \unwind_espfix > 0
+ 	UNWIND_ESPFIX_STACK
+ .endif
+@@ -227,9 +235,18 @@
+ 	pushl	%edx
+ 	pushl	%ecx
+ 	pushl	%ebx
++	movl	%ds, %edx
++	cmpw	$(__USER_DS), %dx
++	je	.Lds_ok_\@
+ 	movl	$(__USER_DS), %edx
+ 	movl	%edx, %ds
++.Lds_ok_\@:
++	movl	%es, %edx
++	cmpw	$(__USER_DS), %dx
++	je	.Les_ok_\@
++	movl	$(__USER_DS), %edx
+ 	movl	%edx, %es
++.Les_ok_\@:
+ 	/* Switch to kernel stack if necessary */
+ .if \switch_stacks > 0
+ 	SWITCH_TO_KERNEL_STACK
+@@ -862,7 +879,12 @@
+ 	/* Restore user registers and segments */
+ 	movl	PT_EIP(%esp), %edx	/* pt_regs->ip */
+ 	movl	PT_OLDESP(%esp), %ecx	/* pt_regs->sp */
++	/* v86: %fs - только если другой; %edi ниже восстанавливается из pt_regs */
++	movl	%fs, %edi
++	cmpw	PT_FS(%esp), %di
++	je	3f
+ 1:	mov	PT_FS(%esp), %fs
++3:
+ 
+ 	popl	%ebx			/* pt_regs->bx */
+ 	addl	$2*4, %esp		/* skip pt_regs->cx and pt_regs->dx */

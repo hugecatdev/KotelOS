@@ -1,0 +1,160 @@
+--- a/src/rust/cpu/cpu.rs
++++ b/src/rust/cpu/cpu.rs
+@@ -3417,6 +3417,125 @@
+     *prefixes = 0
+ }
+ 
++// tests/kprof.py (сборка для замеров, в бандлы не идёт): после каждой пачки инструкций - EIP и адреса
++// возврата со стека ядра (слова в тексте ядра сразу после call) в буфер.
++// Запись: [n, eip, возвраты...], n - число слов после себя; вне ядра - одно слово 0
++const KPROF_SIZE: u32 = 1 << 22;
++pub static mut kprof_on: bool = false;
++static mut KPROF_LO: u32 = 0;
++static mut KPROF_HI: u32 = 0;
++static mut KPROF_POS: u32 = 0;
++static mut KPROF_BUF: [u32; KPROF_SIZE as usize] = [0; KPROF_SIZE as usize];
++
++#[no_mangle]
++pub unsafe fn kprof_set(on: bool, lo: u32, hi: u32) {
++    kprof_on = on;
++    KPROF_LO = lo;
++    KPROF_HI = hi;
++    KPROF_POS = 0;
++}
++#[no_mangle]
++pub unsafe fn kprof_ptr() -> u32 { std::ptr::addr_of!(KPROF_BUF) as u32 }
++#[no_mangle]
++pub unsafe fn kprof_len() -> u32 { KPROF_POS }
++
++// счёт вызовов в ядре (только интерпретатор: перед счётом JIT выключить порогом и сбросом кэша):
++// таблица (адрес возврата, цель) -> сколько раз
++const KPROF_CALLS: usize = 1 << 18;
++pub static mut kprof_calls: bool = false;
++static mut KPROF_CALL_TAB: [u32; 3 * KPROF_CALLS] = [0; 3 * KPROF_CALLS];
++
++#[no_mangle]
++pub unsafe fn kprof_calls_set(on: bool) {
++    kprof_calls = on;
++    if on {
++        for x in KPROF_CALL_TAB.iter_mut() {
++            *x = 0;
++        }
++    }
++}
++#[no_mangle]
++pub unsafe fn kprof_calls_ptr() -> u32 { std::ptr::addr_of!(KPROF_CALL_TAB) as u32 }
++#[no_mangle]
++pub unsafe fn kprof_calls_size() -> u32 { KPROF_CALLS as u32 }
++
++// после push адреса возврата: [esp] - адрес возврата, eip - цель
++pub unsafe fn kprof_call() {
++    if *cpl != 0 {
++        return;
++    }
++    let to = *instruction_pointer as u32;
++    let from = kprof_word(read_reg32(ESP) as u32);
++    if to < KPROF_LO || to >= KPROF_HI || from < KPROF_LO || from >= KPROF_HI {
++        return;
++    }
++    let mut i = (from.wrapping_mul(0x9E37_79B1) ^ to.wrapping_mul(0x85EB_CA77)) as usize & (KPROF_CALLS - 1);
++    for _ in 0..64 {
++        let e = 3 * i;
++        if KPROF_CALL_TAB[e] == from && KPROF_CALL_TAB[e + 1] == to {
++            KPROF_CALL_TAB[e + 2] += 1;
++            return;
++        }
++        if KPROF_CALL_TAB[e] == 0 {
++            KPROF_CALL_TAB[e] = from;
++            KPROF_CALL_TAB[e + 1] = to;
++            KPROF_CALL_TAB[e + 2] = 1;
++            return;
++        }
++        i = (i + 1) & (KPROF_CALLS - 1);
++    }
++}
++
++unsafe fn kprof_byte(a: u32) -> u32 {
++    let p = a.wrapping_sub(0xC000_0000);
++    if p < *memory_size { *memory::mem8.offset(p as isize) as u32 } else { 0 }
++}
++unsafe fn kprof_word(a: u32) -> u32 {
++    let p = a.wrapping_sub(0xC000_0000);
++    if p.wrapping_add(4) <= *memory_size {
++        std::ptr::read_unaligned(memory::mem8.offset(p as isize) as *const u32)
++    }
++    else {
++        0
++    }
++}
++unsafe fn kprof_after_call(w: u32) -> bool {
++    kprof_byte(w - 5) == 0xE8
++        || kprof_byte(w - 2) == 0xFF && kprof_byte(w - 1) & 0x38 == 0x10
++        || kprof_byte(w - 3) == 0xFF && kprof_byte(w - 2) & 0x38 == 0x10
++        || kprof_byte(w - 6) == 0xFF && kprof_byte(w - 5) & 0x38 == 0x10
++        || kprof_byte(w - 7) == 0xFF && kprof_byte(w - 6) & 0x38 == 0x10
++}
++unsafe fn kprof_sample() {
++    if KPROF_POS + 32 > KPROF_SIZE {
++        return;
++    }
++    let base = KPROF_POS as usize;
++    let eip = *instruction_pointer as u32;
++    if *cpl != 0 || eip < KPROF_LO || eip >= KPROF_HI {
++        KPROF_BUF[base] = 0;
++        KPROF_POS += 1;
++        return;
++    }
++    let mut n = 1;
++    KPROF_BUF[base + 1] = eip;
++    let sp = read_reg32(ESP) as u32;
++    if sp >= 0xC000_0000 {
++        let top = (sp | 0x1FFF) as u64 + 1;
++        let mut a = sp;
++        while (a as u64) + 4 <= top && n < 25 {
++            let w = kprof_word(a);
++            if w >= KPROF_LO && w < KPROF_HI && kprof_after_call(w) {
++                n += 1;
++                KPROF_BUF[base + n] = w;
++            }
++            a += 4;
++        }
++    }
++    KPROF_BUF[base] = n as u32;
++    KPROF_POS += n as u32 + 1;
++}
++
+ #[no_mangle]
+ pub unsafe fn main_loop() -> f64 {
+     profiler::stat_increment(stat::MAIN_LOOP);
+@@ -3440,6 +3559,9 @@
+ 
+     loop {
+         do_many_cycles_native();
++        if kprof_on {
++            kprof_sample();
++        }
+ 
+         let now = js::microtick();
+         let t = js::run_hardware_timers(*acpi_enabled, now);
+--- a/src/rust/cpu/instructions.rs
++++ b/src/rust/cpu/instructions.rs
+@@ -2058,6 +2058,9 @@
+     return_on_pagefault!(push32(get_real_eip()));
+     *instruction_pointer = *instruction_pointer + imm32s;
+     dbg_assert!(*is_32 || get_real_eip() < 0x10000);
++    if kprof_calls {
++        kprof_call();
++    }
+ }
+ pub unsafe fn instr16_E9(imm16: i32) {
+     // jmp
+@@ -2446,6 +2449,9 @@
+     return_on_pagefault!(push32(get_real_eip()));
+     dbg_assert!(*is_32 || data < 0x10000);
+     *instruction_pointer = cs + data;
++    if kprof_calls {
++        kprof_call();
++    }
+ }
+ pub unsafe fn instr32_FF_2_mem(addr: i32) {
+     instr32_FF_2_helper(return_on_pagefault!(safe_read32s(addr)));
