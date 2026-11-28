@@ -10,14 +10,22 @@ OUT=${1:-images/bzImage}
 
 mkdir -p $CACHE
 [ -x $TC/bin/i686-linux-musl-gcc ] || curl -fsSL https://musl.cc/i686-linux-musl-cross.tgz | tar -xz -C $CACHE
+# дерево - архив ядра плюс все patches/linux/*.patch. Отпечаток набора патчей лежит в дереве; если
+# набор другой (патч поправили, добавили, убрали), дерево распаковывается заново и патчи
+# накладываются с нуля: на уже наложенный старый вариант патча новый не ляжет
+SUM=$(cat patches/linux/*.patch | sha256sum | cut -d' ' -f1)
+if [ -d $SRC ] && [ "$(cat $SRC/.kt-patches 2>/dev/null)" != "$SUM" ]; then
+  echo "патчи ядра изменились - распаковываю $SRC заново"
+  rm -rf $SRC
+fi
 if [ ! -d $SRC ]; then
   [ -f $CACHE/linux-$VER.tar.xz ] || curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$VER.tar.xz -o $CACHE/linux-$VER.tar.xz
   tar -xJf $CACHE/linux-$VER.tar.xz -C $CACHE
+  for p in patches/linux/*.patch; do
+    patch -d $SRC -p1 -s < $p
+  done
+  echo $SUM > $SRC/.kt-patches
 fi
-# свои правки ядра; уже наложенную (дерево распаковано раньше) второй раз не накладывать
-for p in patches/linux/*.patch; do
-  patch -d $SRC -p1 -R -s -f --dry-run < $p > /dev/null 2>&1 || patch -d $SRC -p1 -s -N < $p
-done
 
 export PATH="$PWD/$TC/bin:$PATH"
 K="make -C $SRC ARCH=x86 CROSS_COMPILE=i686-linux-musl- KBUILD_BUILD_USER=kotel KBUILD_BUILD_HOST=kotel"
