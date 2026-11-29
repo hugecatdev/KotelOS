@@ -54,6 +54,15 @@ def parse_maps(text):
     return out
 
 
+def xorg_cr3(samples, xm):
+    """адресное пространство Xorg: PIE-программы без случайных адресов грузятся почти туда же, и xterm
+    попадает в диапазон текста Xorg - считаются только библиотеки сервера (не сам Xorg, не libc и ld)"""
+    own = [(lo, hi) for lo, hi, _, f in xm
+           if not any(x in os.path.basename(f) for x in ("Xorg", "ld-musl", "libc.", "[vdso]", "libz."))]
+    per = collections.Counter(s & ~0xFFF for e, s in samples if s & 3 == 3 and any(lo <= e < hi for lo, hi in own))
+    return per.most_common(1)[0][0] if per else None
+
+
 def symbols(path):
     out = subprocess.run(["nm", "-n", "--defined-only", path], capture_output=True, text=True).stdout
     if not out.strip():
@@ -119,8 +128,7 @@ def main():
         if a.calls:
             xm = parse_maps(maps)
             samples = list(zip(raw[0::2], raw[1::2]))
-            per = collections.Counter(s & ~0xFFF for e, s in samples if s & 3 == 3 and any(lo <= e < hi for lo, hi, _, _ in xm))
-            cr3 = per.most_common(1)[0][0]
+            cr3 = xorg_cr3(samples, xm)
             seg = [(lo, hi) for lo, hi, _, f in xm if os.path.basename(f) == a.calls]
             lo, hi = min(s[0] for s in seg), max(s[1] for s in seg)
             c.eval(JIT_OFF)
@@ -148,8 +156,7 @@ def report(data, a):
             if lo <= e < hi:
                 return os.path.basename(f), e - lo + off
         return None
-    per = collections.Counter(s & ~0xFFF for e, s in samples if s & 3 == 3 and in_x(e))
-    xcr3 = per.most_common(1)[0][0] if per else None
+    xcr3 = xorg_cr3(samples, xm)
     by = collections.Counter()
     xfile = collections.Counter()
     syms = {k: symbols(v) for k, v in (s.split("=", 1) for s in a.sym)}

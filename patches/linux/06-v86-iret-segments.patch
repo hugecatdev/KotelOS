@@ -1,0 +1,55 @@
+Возврат из исключений и прерываний без лишней загрузки сегментов
+
+То же, что 04 для входа и sysexit, - для RESTORE_REGS (возврат через iret: ошибки страниц, прерывания,
+int 0x80, сигналы). Запись в сегментный регистр - выход из скомпилированного кода JIT v86, а %ds и %es и в
+ядре, и у программ - __USER_DS: из трёх загрузок нужна обычно одна (%fs). Регистр грузится из pt_regs,
+только если значение там другое; %eax свободен - его восстанавливает RESTORE_INT_REGS. Селектор, на
+котором загрузка падает, заменяется нулём (EX_TYPE_ZERO_REG), как раньше у popl (EX_TYPE_POP_ZERO).
+
+--- a/arch/x86/entry/entry_32.S
++++ b/arch/x86/entry/entry_32.S
+@@ -281,20 +281,36 @@
+ .endm
+ 
+ .macro RESTORE_REGS pop=0
+-	RESTORE_INT_REGS
+-1:	popl	%ds
+-2:	popl	%es
+-3:	popl	%fs
+-4:	addl	$(4 + \pop), %esp	/* pop the unused "gs" slot */
++	/*
++	 * v86: a segment register load leaves JIT-compiled code. %ds and %es are
++	 * __USER_DS in the kernel and on return alike, %fs nearly always differs:
++	 * each is loaded from pt_regs only if the value there is another one.
++	 * %eax is free here (RESTORE_INT_REGS restores it). A selector that faults
++	 * is replaced by 0, as the pops did.
++	 */
++	movl	%ds, %eax
++	cmpw	PT_DS(%esp), %ax
++	je	1f
++5:	mov	PT_DS(%esp), %ds
++1:	movl	%es, %eax
++	cmpw	PT_ES(%esp), %ax
++	je	2f
++6:	mov	PT_ES(%esp), %es
++2:	movl	%fs, %eax
++	cmpw	PT_FS(%esp), %ax
++	je	3f
++7:	mov	PT_FS(%esp), %fs
++3:	RESTORE_INT_REGS
++4:	addl	$(4 * 4 + \pop), %esp	/* ds, es, fs (loaded above) and the unused "gs" slot */
+ 	IRET_FRAME
+ 
+ 	/*
+ 	 * There is no _ASM_EXTABLE_TYPE_REG() for ASM, however since this is
+ 	 * ASM the registers are known and we can trivially hard-code them.
+ 	 */
+-	_ASM_EXTABLE_TYPE(1b, 2b, EX_TYPE_POP_ZERO|EX_REG_DS)
+-	_ASM_EXTABLE_TYPE(2b, 3b, EX_TYPE_POP_ZERO|EX_REG_ES)
+-	_ASM_EXTABLE_TYPE(3b, 4b, EX_TYPE_POP_ZERO|EX_REG_FS)
++	_ASM_EXTABLE_TYPE(5b, 1b, EX_TYPE_ZERO_REG|EX_REG_DS)
++	_ASM_EXTABLE_TYPE(6b, 2b, EX_TYPE_ZERO_REG|EX_REG_ES)
++	_ASM_EXTABLE_TYPE(7b, 3b, EX_TYPE_ZERO_REG|EX_REG_FS)
+ .endm
+ 
+ .macro RESTORE_ALL_NMI cr3_reg:req pop=0
