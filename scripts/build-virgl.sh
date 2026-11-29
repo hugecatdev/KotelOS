@@ -73,7 +73,9 @@ tar -xzf $CACHE/virgl-src/virglrenderer-$VIRGL.tar.gz -C $B
 # patches/virgl: 01 - libepoxy берёт функции у Emscripten (нет - abort с именем); 10 - vrend собирается
 # под Emscripten; 11 - сервер vtest внутри модуля; 12 - WebGL2: буферы без glMapBufferRange, блиттер на
 # GLSL ES 3.00, логические операции X смешиванием, перестановку каналов вида текстуры (ALPHA,
-# LUMINANCE, INTENSITY, BGRA - нет TEXTURE_SWIZZLE) делает шейдер. Правятся в $B, патчи - разница с архивами
+# LUMINANCE, INTENSITY, BGRA - нет TEXTURE_SWIZZLE) делает шейдер; 13 - что WebGL2 отвергает, а GL
+# выполняет (рамка текстуры, целочисленные буферы и атрибуты, петли текстура-цель), метка удалённых
+# ключей таблицы объектов, журнал ошибок WebGL. Правятся в $B, патчи - разница с архивами
 for p in patches/virgl/0*-epoxy-*.patch; do patch -d $B/libepoxy-$EPOXY -p1 -s < "$p"; done
 for p in patches/virgl/1*-virgl-*.patch; do [ -f "$p" ] && patch -d $B/virglrenderer-$VIRGL -p1 -s < "$p"; done
 

@@ -1,0 +1,486 @@
+vrend на WebGL2: что WebGL отвергает, а GL выполняет
+
+WebGL2 отбрасывает вызов с ошибкой там, где GLES оставляет неопределённым только результат, и гость
+видел пустое окно или не тот цвет. Под Emscripten:
+- рамка текстуры (CLAMP_TO_BORDER без border clamp) - краевой тексель, а не повтор;
+- очистка целочисленных цветовых буферов - glClearBuffer{u,i}v по их типу (glClear берёт float;
+  заодно исправлено util_format_is_pure_uint(surf && surf->format) - логическое значение вместо формата);
+- входы вершинного шейдера и выходы цвета с типами (use_integer), маски типов - при создании
+  вершинных элементов: без vertex_attrib_binding они не заполнялись;
+- блок сэмплера, на котором лежит цель рисования (петля) или текстура другого базового типа, чем у
+  сэмплера, получает пустую текстуру: WebGL рисует с ней, а не отказывает во всём рисовании;
+- uniform-буфер короче блока в программе (WebGL: "too small", отказ во всём рисовании; программы
+  выделяют буфер по тому, что заполняют) - привязывается шире, если буфер позволяет, иначе перед
+  каждым рисованием копируется в запасной буфер размера блока;
+- проба смешанных форматов цветовых буферов - GL_R8 вместо безразмерного GL_RED;
+- getBufferSubData - прямо через EM_JS: emscripten_webgl_get_proc_address не находил функцию (на неё
+  нет ссылок в сборке), первое же рисование с вершинным буфером шага 0 (glBitmap) звало пустой
+  указатель, и исключение останавливало всю машину.
+Для всех хостов: таблица объектов помечает удалённые ячейки UINTPTR_MAX, а не адресом статической
+переменной - на wasm32 он лежит в пределах номеров объектов гостя (0xfed8): объект с таким номером
+пропадал, контекст программы - навсегда в ошибке.
+Ошибки WebGL: vrend_webgl_errors (vgw_webgl_errors в virgl/vgpu_web.c) - 0 не спрашивать, 1 раз на буфер
+команд, 2 после каждой команды с её именем в журнале; ошибка пишется в журнал, контекст работает.
+Проверка - virgl/guest/webgltest.c.
+
+--- a/src/gallium/auxiliary/util/u_hash_table.c
++++ b/src/gallium/auxiliary/util/u_hash_table.c
+@@ -38,6 +38,7 @@
+  */
+ 
+ 
++#include <stdint.h>
+ #include "pipe/p_compiler.h"
+ #include "util/u_debug.h"
+ 
+@@ -73,6 +74,11 @@
+       ralloc_free(ht);
+       return NULL;
+    }
++   /* Keys here are integers cast to pointers (object handles, resource and context ids), and the
++    * hash table marks a deleted slot with the address of a static variable. On wasm32 that address
++    * is low enough for a handle to reach it: such an object went in as a deleted slot and was never
++    * found again ("Illegal handle", the context in error for good). No handle reaches UINTPTR_MAX */
++   _mesa_hash_table_set_deleted_key(&ht->table, (const void *)UINTPTR_MAX);
+    
+    ht->destroy = destroy;
+    
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -2096,6 +2096,10 @@
+       TRACE_SCOPE_SLOW(vrend_get_comand_name(cmd));
+ 
+       ret = decode_table[cmd](gdctx->grctx, buf, len);
++#ifdef __EMSCRIPTEN__
++      if (vrend_webgl_errors > 1)
++         vrend_webgl_check(gdctx->grctx, vrend_get_comand_name(cmd));
++#endif
+       if (!vrend_check_no_error(gdctx->grctx) && !ret)
+          ret = EINVAL;
+       if (ret) {
+@@ -2106,6 +2110,10 @@
+          return ret;
+       }
+    }
++#ifdef __EMSCRIPTEN__
++   if (vrend_webgl_errors == 1)
++      vrend_webgl_check(gdctx->grctx, "a command buffer");
++#endif
+    return 0;
+ }
+ 
+--- a/src/vrend/vrend_formats.c
++++ b/src/vrend/vrend_formats.c
+@@ -689,7 +689,9 @@
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_id[0], 0);
+ 
+    glBindTexture(GL_TEXTURE_2D, tex_id[1]);
+-   glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, 32, 32, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
++   /* sized: GLES 3.0 has no unsized GL_RED internal format (WebGL2 refuses it, the probe failed and
++    * its error was left pending); GL_R8 is valid on GL 3.0+ and GLES 3.0 */
++   glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, 32, 32, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, tex_id[1], 0);
+ 
+ 
+--- a/src/vrend/vrend_object.c
++++ b/src/vrend/vrend_object.c
+@@ -22,6 +22,7 @@
+  *
+  **************************************************************************/
+ 
++#include <stdint.h>
+ #include "util/u_pointer.h"
+ #include "util/u_memory.h"
+ #include "util/u_hash_table.h"
+@@ -96,8 +97,12 @@
+                     void *data, uint32_t handle,
+                     enum virgl_object_type type)
+ {
+-   struct vrend_object *obj = CALLOC_STRUCT(vrend_object);
++   struct vrend_object *obj;
+ 
++   /* 0 and UINTPTR_MAX are the empty and deleted keys of the table (u_hash_table.c) */
++   if (!handle || (uintptr_t)handle == UINTPTR_MAX)
++      return 0;
++   obj = CALLOC_STRUCT(vrend_object);
+    if (!obj)
+       return 0;
+    obj->handle = handle;
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -83,13 +83,14 @@
+  * glBufferSubData (the fallback below) and read with WebGL's getBufferSubData,
+  * which is not part of GLES and therefore not available through epoxy. */
+ #define VREND_HAVE_BUFFER_MAP 0
+-static void vrend_get_buffer_sub_data(GLenum target, GLintptr offset, GLsizeiptr size, void *data)
+-{
+-   static void (*get)(GLenum, GLintptr, GLsizeiptr, void *);
+-   if (!get)
+-      get = (void (*)(GLenum, GLintptr, GLsizeiptr, void *))emscripten_webgl_get_proc_address("glGetBufferSubData");
+-   get(target, offset, size, data);
+-}
++/* WebGL's getBufferSubData, called from here (EM_JS): epoxy would send glGetBufferSubData to desktop GL,
++ * and emscripten_webgl_get_proc_address finds only the GL functions the build references - it returned
++ * NULL, the first draw with a stride 0 vertex buffer (glBitmap) called that, and the exception stopped
++ * the whole machine */
++#include <emscripten/em_js.h>
++EM_JS(void, vrend_get_buffer_sub_data, (GLenum target, GLintptr offset, GLsizeiptr size, void *data), {
++   GLctx.getBufferSubData(target, offset, HEAPU8, data, size);
++})
+ #else
+ #define VREND_HAVE_BUFFER_MAP 1
+ #endif
+@@ -474,7 +475,13 @@
+    uint64_t vs_fs_key;
+ 
+    uint32_t ubo_used_mask[PIPE_SHADER_TYPES];
++#ifdef __EMSCRIPTEN__
++   // UNIFORM_BLOCK_DATA_SIZE of each block (by gallium buffer index), 0 - not in the program
++   GLint ubo_data_size[PIPE_SHADER_TYPES][PIPE_MAX_CONSTANT_BUFFERS];
++#endif
+    uint32_t samplers_used_mask[PIPE_SHADER_TYPES];
++   uint32_t samplers_sint_mask[PIPE_SHADER_TYPES];
++   uint32_t samplers_uint_mask[PIPE_SHADER_TYPES];
+    // a subset of samplers_used_mask
+    uint32_t shadow_samp_mask[PIPE_SHADER_TYPES];
+ 
+@@ -679,6 +686,10 @@
+    // for elements of `views` and 'samplers' indicated by set dirty bits:
+    // texture-to-texture-unit binding is needed before next draw
+    uint32_t dirty_mask;
++#ifdef __EMSCRIPTEN__
++   // used samplers whose unit got no texture (webgl_refuses_view)
++   uint32_t webgl_empty_mask;
++#endif
+ 
+    // only used for gles host contexts to emulate textureQueryLevels().
+    // compact array corresponding only to valid elements of `views`, with length
+@@ -717,6 +728,11 @@
+ #define VREND_PROGRAM_NQUEUE_MASK (VREND_PROGRAM_NQUEUES - 1)
+ 
+ struct vrend_sub_context {
++#ifdef __EMSCRIPTEN__
++   // uniform buffers too small for the program's block, copied before a draw (by binding point)
++   GLuint webgl_ubo_scratch[64];
++   GLsizeiptr webgl_ubo_scratch_size[64];
++#endif
+    struct list_head head;
+ 
+    virgl_gl_context gl_context;
+@@ -1700,6 +1716,8 @@
+       assert(!sinfo->shadow_samp_mask);
+    }
+    sprog->samplers_used_mask[shader_type] = sinfo->samplers_used_mask;
++   sprog->samplers_sint_mask[shader_type] = sinfo->samplers_sint_mask;
++   sprog->samplers_uint_mask[shader_type] = sinfo->samplers_uint_mask;
+    sprog->shadow_samp_mask[shader_type] = sinfo->shadow_samp_mask;
+ 
+    return next_sampler_id;
+@@ -1761,6 +1779,15 @@
+ 
+          GLuint loc = vrend_get_uniform_block_index(sprog, name, shader_type);
+          vrend_uniform_block_binding(sprog, shader_type, loc, next_ubo_id++);
++#ifdef __EMSCRIPTEN__
++         if (ubo_idx < PIPE_MAX_CONSTANT_BUFFERS) {
++            GLint size = 0;
++            if (loc != GL_INVALID_INDEX)
++               glGetActiveUniformBlockiv(sprog->is_pipeline ? sprog->ss[shader_type]->program_id : sprog->id.program,
++                                         loc, GL_UNIFORM_BLOCK_DATA_SIZE, &size);
++            sprog->ubo_data_size[shader_type][ubo_idx] = size;
++         }
++#endif
+       }
+    }
+ 
+@@ -2541,7 +2568,12 @@
+    case PIPE_TEX_WRAP_CLAMP: if (vrend_state.use_core_profile == false) return GL_CLAMP; else return GL_CLAMP_TO_EDGE;
+ 
+    case PIPE_TEX_WRAP_CLAMP_TO_EDGE: return GL_CLAMP_TO_EDGE;
+-   case PIPE_TEX_WRAP_CLAMP_TO_BORDER: return GL_CLAMP_TO_BORDER;
++   case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
++      /* GLES without border clamp (WebGL2) refuses the mode, and the sampler would keep wrapping
++       * around: the edge texel instead of the border colour */
++      if (vrend_state.use_gles && !has_feature(feat_sampler_border_colors))
++         return GL_CLAMP_TO_EDGE;
++      return GL_CLAMP_TO_BORDER;
+ 
+    case PIPE_TEX_WRAP_MIRROR_REPEAT: return GL_MIRRORED_REPEAT;
+    case PIPE_TEX_WRAP_MIRROR_CLAMP:
+@@ -3448,6 +3480,9 @@
+ 
+       if (desc->nr_channels == 4 && desc->swizzle[0] == PIPE_SWIZZLE_Z)
+          v->zyxw_bitmask |= 1 << i;
++      /* the shader key takes the types of the inputs from here; on a host without
++       * vertex_attrib_binding they were never filled */
++      UPDATE_INT_SIGN_MASK(elements[i].src_format, i, v->signed_int_bitmask, v->unsigned_int_bitmask);
+    }
+ 
+    ret_handle = vrend_renderer_object_insert(ctx, v, handle,
+@@ -4930,21 +4965,24 @@
+ 
+    if (buffers & PIPE_CLEAR_COLOR) {
+       uint32_t mask = 0;
++      bool any_int = false;
+       for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
+-         if (sub_ctx->surf[i])
++         if (sub_ctx->surf[i]) {
+             mask |= (1 << i);
++            any_int |= util_format_is_pure_integer(sub_ctx->surf[i]->format);
++         }
+       }
+-      if (mask != (buffers >> 2)) {
++      /* glClear takes a float colour, undefined for an integer buffer (WebGL refuses the call):
++       * those are cleared one by one with the value of their own type */
++      if (mask != (buffers >> 2) || any_int) {
+          mask = buffers >> 2;
+          while (mask) {
+             int i = u_bit_scan(&mask);
+-            if (i < PIPE_MAX_COLOR_BUFS && sub_ctx->surf[i] &&
+-                util_format_is_pure_uint(sub_ctx->surf[i] &&
+-                                         sub_ctx->surf[i]->format))
++            if (i >= PIPE_MAX_COLOR_BUFS || !sub_ctx->surf[i])
++               continue;
++            if (util_format_is_pure_uint(sub_ctx->surf[i]->format))
+                 glClearBufferuiv(GL_COLOR, i, (GLuint *)colorf);
+-            else if (i < PIPE_MAX_COLOR_BUFS && sub_ctx->surf[i] &&
+-                     util_format_is_pure_sint(sub_ctx->surf[i] &&
+-                                              sub_ctx->surf[i]->format))
++            else if (util_format_is_pure_sint(sub_ctx->surf[i]->format))
+                 glClearBufferiv(GL_COLOR, i, (GLint *)colorf);
+             else
+                 glClearBufferfv(GL_COLOR, i, (GLfloat *)colorf);
+@@ -5342,6 +5380,39 @@
+    }
+ }
+ 
++#ifdef __EMSCRIPTEN__
++/* WebGL refuses a whole draw (GL_INVALID_OPERATION) when the texture on the unit of a sampler the
++ * program uses is attached to the framebuffer it draws to ("feedback loop"), or is of another base
++ * type (float, signed or unsigned integer) than the sampler - even if this draw never samples it;
++ * GL leaves only what such a sampler returns undefined. Such a unit gets no texture: WebGL samples
++ * an empty unit as an incomplete texture and draws. Looked at before every draw: the answer
++ * changes with the framebuffer too */
++static bool webgl_refuses_view(const struct vrend_sub_context *sub_ctx,
++                               const struct vrend_linked_shader_program *sprog, int shader_type,
++                               int i, const struct vrend_sampler_view *view)
++{
++   if (!view || !view->texture)
++      return true;
++   bool sint = util_format_is_pure_sint(view->format), uint = util_format_is_pure_uint(view->format);
++   if (sint != !!(sprog->samplers_sint_mask[shader_type] & (1u << i)) ||
++       uint != !!(sprog->samplers_uint_mask[shader_type] & (1u << i)))
++      return true;
++   if (has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER))
++      return false;
++   /* without texture views the levels WebGL looks at are the texture's base..max level, which the
++    * view's first..last level is set to */
++   for (uint32_t k = 0; k < sub_ctx->nr_cbufs; k++) {
++      const struct vrend_surface *s = sub_ctx->surf[k];
++      if (s && s->texture == view->texture && s->level >= view->u.tex.first_level &&
++          s->level <= view->u.tex.last_level)
++         return true;
++   }
++   const struct vrend_surface *z = sub_ctx->zsurf;
++   return z && z->texture == view->texture && z->level >= view->u.tex.first_level &&
++          z->level <= view->u.tex.last_level;
++}
++#endif
++
+ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+                                               int shader_type,
+                                               GLuint next_sampler_id)
+@@ -5357,6 +5428,25 @@
+       int i = u_bit_scan(&mask);
+       struct vrend_sampler_view *tview = shader_view->views[i];
+ 
++#ifdef __EMSCRIPTEN__
++      bool empty = webgl_refuses_view(sub_ctx, sprog, shader_type, i, tview);
++      if (empty != !!(shader_view->webgl_empty_mask & (1u << i)))
++         dirty |= 1u << i;
++      if ((dirty & (1u << i)) && empty) {
++         static const GLenum targets[] = {GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
++                                          GL_TEXTURE_2D_ARRAY};
++         glActiveTexture(GL_TEXTURE0 + next_sampler_id);
++         glUniform1i(sprog->sampler_locs[shader_type][sampler_index], next_sampler_id);
++         for (unsigned t = 0; t < ARRAY_SIZE(targets); t++)
++            glBindTexture(targets[t], 0);
++         shader_view->webgl_empty_mask |= 1u << i;
++         sampler_index++;
++         next_sampler_id++;
++         continue;
++      }
++      if (dirty & (1u << i))
++         shader_view->webgl_empty_mask &= ~(1u << i);
++#endif
+       if ((dirty & (1 << i)) && tview) {
+          glActiveTexture(GL_TEXTURE0 + next_sampler_id);
+          glUniform1i(sprog->sampler_locs[shader_type][sampler_index], next_sampler_id);
+@@ -5444,6 +5534,27 @@
+    dirty = sub_ctx->const_bufs_dirty[shader_type];
+    update = dirty & sub_ctx->const_bufs_used_mask[shader_type];
+ 
++#ifdef __EMSCRIPTEN__
++   /* WebGL refuses a whole draw when a uniform buffer range is smaller than its block in the program
++    * ("too small"); GL leaves only reads past its end undefined, and programs size the buffer by what
++    * they fill. Such a range is bound wider if its buffer reaches; a buffer too short is copied into a
++    * scratch one of the block's size before every draw (its contents change without a rebind) */
++   uint32_t widen = 0, copy = 0;
++   for (uint32_t m = mask & sub_ctx->const_bufs_used_mask[shader_type]; m; m &= m - 1) {
++      int i = ffs(m) - 1;
++      const struct pipe_constant_buffer *c = &sub_ctx->cbs[shader_type][i];
++      const struct vrend_resource *r = (const struct vrend_resource *)c->buffer;
++      GLint need = i < PIPE_MAX_CONSTANT_BUFFERS ? sub_ctx->prog->ubo_data_size[shader_type][i] : 0;
++      if (!r || need <= (GLint)c->buffer_size)
++         continue;
++      if (c->buffer_offset + (uint32_t)need <= r->base.width0)
++         widen |= 1u << i;
++      else
++         copy |= 1u << i;
++   }
++   update |= copy;
++#endif
++
+    if (!update)
+       return next_ubo_id + util_bitcount(mask);
+ 
+@@ -5456,6 +5567,38 @@
+          cb = &sub_ctx->cbs[shader_type][i];
+          res = (struct vrend_resource *)cb->buffer;
+ 
++#ifdef __EMSCRIPTEN__
++         GLint need = i < PIPE_MAX_CONSTANT_BUFFERS ? sub_ctx->prog->ubo_data_size[shader_type][i] : 0;
++         if ((widen & (1u << i))) {
++            glBindBufferRange(GL_UNIFORM_BUFFER, next_ubo_id, res->gl_id, cb->buffer_offset, need);
++            dirty &= ~(1 << i);
++            next_ubo_id++;
++            continue;
++         }
++         if ((copy & (1u << i)) && next_ubo_id < ARRAY_SIZE(sub_ctx->webgl_ubo_scratch)) {
++            GLuint *s = &sub_ctx->webgl_ubo_scratch[next_ubo_id];
++            GLsizeiptr *ssize = &sub_ctx->webgl_ubo_scratch_size[next_ubo_id];
++            if (!*s)
++               glGenBuffers(1, s);
++            glBindBuffer(GL_COPY_WRITE_BUFFER, *s);
++            if (*ssize < need) {
++               glBufferData(GL_COPY_WRITE_BUFFER, need, NULL, GL_STREAM_DRAW);
++               *ssize = need;
++            }
++            if (cb->buffer_offset < res->base.width0) {
++               glBindBuffer(GL_COPY_READ_BUFFER, res->gl_id);
++               glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, cb->buffer_offset, 0,
++                                   MIN2(cb->buffer_size, res->base.width0 - cb->buffer_offset));
++               glBindBuffer(GL_COPY_READ_BUFFER, 0);
++            }
++            glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
++            glBindBufferRange(GL_UNIFORM_BUFFER, next_ubo_id, *s, 0, need);
++            dirty &= ~(1 << i);
++            next_ubo_id++;
++            continue;
++         }
++#endif
++
+          glBindBufferRange(GL_UNIFORM_BUFFER, next_ubo_id, res->gl_id,
+                            cb->buffer_offset, cb->buffer_size);
+          dirty &= ~(1 << i);
+@@ -7640,12 +7783,33 @@
+    return VIRGL_RESOURCE_FD_INVALID;
+ }
+ 
++#ifdef __EMSCRIPTEN__
++/* WebGL getError is a synchronous round trip to the GPU process. vrend_webgl_errors: 0 - don't ask,
++ * 1 - once per command buffer, 2 - after every command (the log names it). A WebGL error dropped one
++ * call and left the state as it was: it is logged and counted, the context goes on */
++int vrend_webgl_errors;
++static unsigned webgl_error_count;
++
++void vrend_webgl_check(struct vrend_context *ctx, const char *after)
++{
++   GLenum err;
++   while ((err = glGetError()) != GL_NO_ERROR) {
++      unsigned n = ++webgl_error_count;
++      if (n <= 16 || !(n & (n - 1)))
++         virgl_error("WebGL error 0x%04x after %s, context %d (%u in all)\n", err, after,
++                     ctx ? (int)ctx->ctx_id : -1, n);
++   }
++}
++
++unsigned vrend_webgl_error_count(void)
++{
++   return webgl_error_count;
++}
++#endif
++
+ bool vrend_check_no_error(struct vrend_context *ctx)
+ {
+ #if defined(__EMSCRIPTEN__) && !defined(CHECK_GL_ERRORS)
+-   /* WebGL getError is a synchronous round trip to the GPU process, and this runs after every
+-    * decoded command (a quarter of the time of glxgears); without CHECK_GL_ERRORS the answer only
+-    * went to the log */
+    (void)ctx;
+    return true;
+ #else
+@@ -7686,6 +7850,11 @@
+ }
+ 
+ static bool use_integer(void) {
++#ifdef __EMSCRIPTEN__
++   /* WebGL refuses a draw whose vertex input or colour output is declared float while its attribute
++    * is integer (glVertexAttribIPointer) or its colour buffer is: inputs and outputs get their types */
++   return true;
++#endif
+    if (getenv("VIRGL_USE_INTEGER"))
+       return true;
+ 
+@@ -7937,6 +8106,9 @@
+ static void vrend_destroy_sub_context(struct vrend_sub_context *sub)
+ {
+    vrend_clicbs->make_current(sub->gl_context);
++#ifdef __EMSCRIPTEN__
++   glDeleteBuffers(ARRAY_SIZE(sub->webgl_ubo_scratch), sub->webgl_ubo_scratch);
++#endif
+ 
+    if (has_feature(feat_images)) {
+       for (int shader_type = PIPE_SHADER_VERTEX;
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -200,6 +200,11 @@
+ #define VREND_USE_GBM_LAYOUT (1 << 7)
+ 
+ bool vrend_check_no_error(struct vrend_context *ctx);
++#ifdef __EMSCRIPTEN__
++extern int vrend_webgl_errors;
++void vrend_webgl_check(struct vrend_context *ctx, const char *after);
++unsigned vrend_webgl_error_count(void);
++#endif
+ 
+ const struct virgl_resource_pipe_callbacks *
+ vrend_renderer_get_pipe_callbacks(void);
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -7852,6 +7852,14 @@
+ {
+    sinfo->use_pervertex_in = ctx->has_pervertex;
+    sinfo->samplers_used_mask = ctx->samplers_used;
++   sinfo->samplers_sint_mask = sinfo->samplers_uint_mask = 0;
++   for (uint32_t m = ctx->samplers_used; m; m &= m - 1) {
++      int i = ffs(m) - 1;
++      if (ctx->samplers[i].tgsi_sampler_return == TGSI_RETURN_TYPE_SINT)
++         sinfo->samplers_sint_mask |= 1u << i;
++      else if (ctx->samplers[i].tgsi_sampler_return == TGSI_RETURN_TYPE_UINT)
++         sinfo->samplers_uint_mask |= 1u << i;
++   }
+    sinfo->images_used_mask = ctx->images_used_mask;
+    sinfo->image_binding_offset = ctx->key->image_binding_offset;
+    sinfo->image_last_binding = ctx->key->image_binding_offset + ctx->image_last_binding;
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -134,6 +134,9 @@
+    int8_t fs_output_layout[12];
+ 
+    uint32_t samplers_used_mask;
++   /* samplers returning signed / unsigned integers (isampler*, usampler*) */
++   uint32_t samplers_sint_mask;
++   uint32_t samplers_uint_mask;
+    uint32_t images_used_mask;
+    uint32_t image_binding_offset;
+    int32_t image_last_binding;

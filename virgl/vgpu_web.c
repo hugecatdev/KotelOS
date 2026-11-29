@@ -85,6 +85,23 @@ EMSCRIPTEN_KEEPALIVE int vgw_init(void)
    return 0;
 }
 
+/* ошибки WebGL (vrend_renderer.c): 0 - не спрашивать, 1 - раз на буфер команд, 2 - после каждой
+ * команды, с её именем в журнале. Вызов, который WebGL отверг, пропадает, контекст работает дальше */
+extern int vrend_webgl_errors;
+unsigned vrend_webgl_error_count(void);
+
+void vrend_webgl_check(void *ctx, const char *after);
+
+EMSCRIPTEN_KEEPALIVE unsigned vgw_webgl_errors(int level)
+{
+   /* накопленные до сих пор - в журнал сейчас, а не первой же команде следующей программы */
+   if (ready)
+      vrend_webgl_check(NULL, "earlier calls");
+   if (level >= 0)
+      vrend_webgl_errors = level;
+   return vrend_webgl_error_count();
+}
+
 /* ---- ресурсы ---- */
 
 EMSCRIPTEN_KEEPALIVE int vgw_resource_create(uint32_t handle, uint32_t target, uint32_t format,
