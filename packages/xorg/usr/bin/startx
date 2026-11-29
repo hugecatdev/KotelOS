@@ -48,10 +48,13 @@ for c in /sys/class/drm/card*-*; do
 done
 [ -n "$card" ] || { echo "startx: нет экрана (карты KMS в /sys/class/drm)" >&2; exit 1; }
 
+# :unscaled - сервер не масштабирует растровые шрифты: xterm в UTF-8 ищет шрифт двойной ширины, которого
+# в misc-fixed нет, и сервер собирал его из 6x13 по всем 4121 глифу при каждом запуске xterm (60%
+# инструкций запуска); без масштабирования такой шрифт просто не находится
 conf=/tmp/xorg.conf
 cat > $conf <<EOF
 Section "Files"
-  FontPath "/usr/share/fonts/misc"
+  FontPath "/usr/share/fonts/misc:unscaled"
   FontPath "built-ins"
 EndSection
 Section "ServerFlags"

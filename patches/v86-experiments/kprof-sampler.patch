@@ -1,6 +1,6 @@
 --- a/src/rust/cpu/cpu.rs
 +++ b/src/rust/cpu/cpu.rs
-@@ -3417,6 +3417,125 @@
+@@ -3417,6 +3417,167 @@
      *prefixes = 0
  }
  
@@ -46,14 +46,34 @@
 +#[no_mangle]
 +pub unsafe fn kprof_calls_size() -> u32 { KPROF_CALLS as u32 }
 +
-+// после push адреса возврата: [esp] - адрес возврата, eip - цель
-+pub unsafe fn kprof_call() {
-+    if *cpl != 0 {
-+        return;
-+    }
++// вызовы в коде одного процесса (kprof_user): его CR3 и отрезок адресов; CR3 0 - вызовы в ядре
++static mut KPROF_UCR3: u32 = 0;
++static mut KPROF_ULO: u32 = 0;
++static mut KPROF_UHI: u32 = 0;
++
++#[no_mangle]
++pub unsafe fn kprof_user(cr3: u32, lo: u32, hi: u32) {
++    KPROF_UCR3 = cr3 & !0xFFF;
++    KPROF_ULO = lo;
++    KPROF_UHI = hi;
++}
++
++// после call: from - адрес возврата, eip - цель
++pub unsafe fn kprof_call(from: u32) {
 +    let to = *instruction_pointer as u32;
-+    let from = kprof_word(read_reg32(ESP) as u32);
-+    if to < KPROF_LO || to >= KPROF_HI || from < KPROF_LO || from >= KPROF_HI {
++    let (lo, hi) = if KPROF_UCR3 == 0 {
++        if *cpl != 0 {
++            return;
++        }
++        (KPROF_LO, KPROF_HI)
++    }
++    else {
++        if *cpl != 3 || (*cr.offset(3) as u32) & !0xFFF != KPROF_UCR3 {
++            return;
++        }
++        (KPROF_ULO, KPROF_UHI)
++    };
++    if to < lo || to >= hi || from < lo || from >= hi {
 +        return;
 +    }
 +    let mut i = (from.wrapping_mul(0x9E37_79B1) ^ to.wrapping_mul(0x85EB_CA77)) as usize & (KPROF_CALLS - 1);
@@ -93,8 +113,30 @@
 +        || kprof_byte(w - 6) == 0xFF && kprof_byte(w - 5) & 0x38 == 0x10
 +        || kprof_byte(w - 7) == 0xFF && kprof_byte(w - 6) & 0x38 == 0x10
 +}
++// выборки всего гостя (kprof_all): пары (eip, cr3 | cpl)
++const KPROF_ASIZE: u32 = 1 << 21;
++pub static mut kprof_all: bool = false;
++static mut KPROF_APOS: u32 = 0;
++static mut KPROF_ABUF: [u32; KPROF_ASIZE as usize] = [0; KPROF_ASIZE as usize];
++
++#[no_mangle]
++pub unsafe fn kprof_all_set(on: bool) {
++    kprof_all = on;
++    KPROF_APOS = 0;
++}
++#[no_mangle]
++pub unsafe fn kprof_all_ptr() -> u32 { std::ptr::addr_of!(KPROF_ABUF) as u32 }
++#[no_mangle]
++pub unsafe fn kprof_all_len() -> u32 { KPROF_APOS }
++
 +unsafe fn kprof_sample() {
-+    if KPROF_POS + 32 > KPROF_SIZE {
++    if kprof_all && KPROF_APOS + 2 <= KPROF_ASIZE {
++        let p = KPROF_APOS as usize;
++        KPROF_ABUF[p] = *instruction_pointer as u32;
++        KPROF_ABUF[p + 1] = (*cr.offset(3) as u32) & !0xFFF | *cpl as u32;
++        KPROF_APOS += 2;
++    }
++    if !kprof_on || KPROF_POS + 32 > KPROF_SIZE {
 +        return;
 +    }
 +    let base = KPROF_POS as usize;
@@ -126,11 +168,11 @@
  #[no_mangle]
  pub unsafe fn main_loop() -> f64 {
      profiler::stat_increment(stat::MAIN_LOOP);
-@@ -3440,6 +3559,9 @@
+@@ -3440,6 +3601,9 @@
  
      loop {
          do_many_cycles_native();
-+        if kprof_on {
++        if kprof_on || kprof_all {
 +            kprof_sample();
 +        }
  
@@ -138,22 +180,32 @@
          let t = js::run_hardware_timers(*acpi_enabled, now);
 --- a/src/rust/cpu/instructions.rs
 +++ b/src/rust/cpu/instructions.rs
-@@ -2058,6 +2058,9 @@
-     return_on_pagefault!(push32(get_real_eip()));
+@@ -2055,9 +2055,13 @@
+ }
+ pub unsafe fn instr32_E8(imm32s: i32) {
+     // call
+-    return_on_pagefault!(push32(get_real_eip()));
++    let ret = get_real_eip();
++    return_on_pagefault!(push32(ret));
      *instruction_pointer = *instruction_pointer + imm32s;
      dbg_assert!(*is_32 || get_real_eip() < 0x10000);
 +    if kprof_calls {
-+        kprof_call();
++        kprof_call(ret as u32);
 +    }
  }
  pub unsafe fn instr16_E9(imm16: i32) {
      // jmp
-@@ -2446,6 +2449,9 @@
-     return_on_pagefault!(push32(get_real_eip()));
+@@ -2443,9 +2447,13 @@
+ pub unsafe fn instr32_FF_2_helper(data: i32) {
+     // call near
+     let cs = get_seg_cs();
+-    return_on_pagefault!(push32(get_real_eip()));
++    let ret = get_real_eip();
++    return_on_pagefault!(push32(ret));
      dbg_assert!(*is_32 || data < 0x10000);
      *instruction_pointer = cs + data;
 +    if kprof_calls {
-+        kprof_call();
++        kprof_call(ret as u32);
 +    }
  }
  pub unsafe fn instr32_FF_2_mem(addr: i32) {
