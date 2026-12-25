@@ -30,8 +30,9 @@ scripts/build-v86.sh            # v86 из исходников + patches/v86/ -
 scripts/build-virgl.sh          # virglrenderer и libepoxy в wasm + patches/virgl/ -> vendor/virgl/ (Emscripten качает в .cache/), 3D для OpenGL
 python3 scripts/jdk8.py --cds   # архив классов CDS для jdk8: снимается в госте (после build.sh, потом build.sh ещё раз)
 python3 tests/run.py            # тесты моста в headless Chromium (--build - сначала собрать, -k имя - выборочно)
+python3 tests/jitcheck.py       # побайтная сверка программ i386 на хосте и под JIT гостя
 python3 tests/mpl.py            # matplotlib с patches/matplotlib.patch против исходного: те же картинки (--time - время кадров на хосте)
-./release.py                    # бандлы сайта из bundles/ (python, standard, micro, xorg, dwm, sqlite, qt) -> site/ИМЯ/index.html
+./release.py                    # бандлы сайта из bundles/ (python, standard, micro, xorg, dwm, sqlite, qt, greenos) -> site/ИМЯ/index.html
 python3 tests/shots.py          # снимки бандлов сайта для README -> docs/img/ (на ПК и телефоне, -l - список сцен)
 python3 scripts/wallpaper.py    # обои бандла dwm (кот в котле, прозрачный фон) -> bundles/dwm/logo.png
 python3 tests/mem.py site/standard/index.html  # память вкладки с бандлом (--save - всплеск при kt save, --profile папка - возврат из сохранения)
@@ -127,6 +128,23 @@ python3 tests/bench.py vendor/v86 ПАПКА...     # скорость сбор�
     обращений в сессии X 35%. Размен: горячие циклы 0.93-0.96 по времени (Lua,
     CPython, sha256), прогретый X ~0.95, холодные запуски 1.02-1.03, процессора
     +3-8% (модули крупнее). Выключить на ходу - `set_jit_config(9, 0)`.
+  - `18-net-relay.patch` - смена сетевого адаптера через `set_relay` на ходу.
+  - `19-jit-module-lru.patch` - до 1800 модулей JIT. При заполнении таблицы
+    освобождаются места, которые давно не использовались.
+  - `20-svga-lfb-fast-path.patch` - быстрый доступ к видеопамяти через TLB
+    с учётом страниц, изменённых с прошлого кадра.
+  - `21-rep-stos-fill.patch` - заполнение памяти по страницам, включая
+    невыровненные буферы. Повторяющийся байт записывает `memory.fill`.
+  - `22-sse-wasm.patch` - JIT переводит операции SSE/SSE2 в скалярные команды
+    WebAssembly и SIMD. У сборки без SIMD остаются обработчики векторных команд.
+  - `23-x87-jit.patch` - передача операндов x87 прямо из JIT и точные преобразования
+    между обычными числами одинарной, двойной и расширенной точности.
+  - `24-jit-branch-history.patch` - при выборе путей для компиляции JIT учитывает,
+    куда переходил интерпретатор. См. [замеры и проверку](v86-performance.md).
+  - `25-small-initrd.patch` - на машинах с 32–64 МиБ памяти загрузчик помещает
+    initrd между областью распаковки ядра и памятью BIOS. Например,
+    `python3 bundle.py --bare --cfg boot.mem=32 -o build/small.html`.
+    Объём памяти должен вмещать ещё и распакованные файлы, и работающие программы.
 
   Профили: `PROFILER=1 OUT=build/v86-prof scripts/build-v86.sh` - сборка со
   счётчиками JIT (в 2.6 раза медленнее), `python3 tests/jitprof.py БАНДЛ НАГРУЗКА` -

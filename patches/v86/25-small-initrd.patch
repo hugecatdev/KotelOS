@@ -1,0 +1,63 @@
+Загрузка ядра с небольшим объёмом памяти
+
+При загрузке bzImage v86 записывал initrd по адресу 64 МиБ, за пределами
+машины с 64 МиБ, а объём меньше 64 МиБ округлял вверх. Теперь минимальный
+объём с initrd равен 32 МиБ, как в настройках boot.mem. Если запаса для
+initrd в обычном месте нет, кладём его ниже, вне диапазона распаковки ядра
+(Documentation/arch/x86/boot.rst) и с запасом для BIOS.
+
+Снимки и положение initrd у штатных сборок не меняются. Тест в tests/run.py
+стартует без снимка, чтобы пройти через загрузчик.
+
+diff --git a/src/cpu.js b/src/cpu.js
+--- a/src/cpu.js
++++ b/src/cpu.js
+@@ -1001,7 +1001,7 @@
+ {
+     this.create_memory(
+         settings.memory_size || 64 * 1024 * 1024,
+-        settings.initrd ? 64 * 1024 * 1024 : 1024 * 1024,
++        settings.initrd ? 32 * 1024 * 1024 : 1024 * 1024,
+     );
+
+     if(settings.disable_jit)
+diff --git a/src/kernel.js b/src/kernel.js
+--- a/src/kernel.js
++++ b/src/kernel.js
+@@ -45,9 +45,7 @@
+
+     const KERNEL_HIGH_ADDRESS = 0x100000;
+
+-    // Put the initrd at the 64 MB boundary. This means the minimum memory size
+-    // is 64 MB plus the size of the initrd.
+-    // Note: If set too low, kernel may fail to load the initrd with "invalid magic at start of compressed archive"
++    // Default address, above the kernel decompression area.
+     const INITRD_ADDRESS = 64 << 20;
+
+     const quiet = false;
+@@ -158,5 +156,25 @@
+     {
+         ramdisk_address = INITRD_ADDRESS;
+         ramdisk_size = initrd.byteLength;
++
++        // Small machines cannot fit the initrd at 64 MiB. Keep a MiB for
++        // firmware and respect the inclusive upper bound from the kernel.
++        const top = Math.min(mem8.length - (1 << 20), protocol >= 0x203 ? initrd_addr_max + 1 : 0x38000000);
++        if(ramdisk_address + ramdisk_size > top)
++        {
++            // Linux boot protocol 2.10 supplies the space needed at startup.
++            // A non-relocatable kernel moves itself to pref_address.
++            const alignment = kernel_alignment || 1;
++            const start = relocatable_kernel ?
++                Math.ceil(KERNEL_HIGH_ADDRESS / alignment) * alignment :
++                pref_address + pref_address_high * 0x100000000;
++            ramdisk_address = Math.floor((top - ramdisk_size) / 4096) * 4096;
++            if(protocol < 0x20A || !init_size ||
++               ramdisk_address <= KERNEL_HIGH_ADDRESS + protected_mode_kernel.length ||
++               ramdisk_address < start + init_size)
++            {
++                throw new Error("Not enough memory to place the initrd safely");
++            }
++        }
+
+         dbg_assert(KERNEL_HIGH_ADDRESS + protected_mode_kernel.length < ramdisk_address);

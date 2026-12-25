@@ -62,6 +62,27 @@ F static uint32_t deep(uint32_t d, uint32_t s) { return d == 0 ? mix(s, 1) : add
 
 static void on_alarm(int sig) { (void)sig; ticks++; }
 
+/* Интерпретатор долго видит только путь mask=0. После прогрева проверяем оба
+ * пропущенных JIT пути, по месту и на следующую страницу кода. Оба используют
+ * флаги, оставшиеся после сравнения, в том числе при выходе из модуля. */
+extern uint32_t change_path(uint32_t s, uint32_t mask);
+__asm__(".pushsection .text.jitbranch,\"ax\"\n"
+        ".balign 4096\n"
+        "change_path:\n"
+        "mov 4(%esp),%eax\n"
+        "mov 8(%esp),%ecx\n"
+        "cmp $1,%ecx\n"
+        "jb 1f\n"
+        "sbb $17,%eax\n"
+        "1: cmp $2,%ecx\n"
+        "jae 2f\n"
+        "adc $23,%eax\n"
+        "ret\n"
+        ".balign 4096\n"
+        "2: adc $41,%eax\n"
+        "ret\n"
+        ".popsection\n");
+
 int main(void)
 {
     table[0] = mix, table[1] = add3, table[2] = rot, table[3] = sel;
@@ -81,6 +102,10 @@ int main(void)
     for (uint32_t i = 0; i < 30000; i++)
         s = deep(i % 60, s);
     printf("deep %08x\n", s);
+
+    for (uint32_t i = 0; i < 2000000; i++)
+        s = change_path(s, i < 1500000 ? 0 : i % 3);
+    printf("change_path %08x\n", s);
 
     /* сигналы посреди долгого цикла вызовов: обработчик на другой странице, возврат - в середину */
     struct itimerval it = {{0, 2000}, {0, 2000}};

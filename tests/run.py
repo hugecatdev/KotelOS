@@ -441,6 +441,7 @@ def main():
         f.write(EMBED_SITE % json.dumps("startx"))
     shutil.copy("embed.js", www)
     for args in (["-o", www + "/t.html", "-n", "test"] + worker + PKGS,
+                 ["-o", www + "/small.html", "-n", "small", "--bare", "--cfg", "boot.mem=32"] + worker,
                  ["-o", www + "/snap.html", "-n", "snap", "fun", "--snap", "--version", "t1"] + worker,
                  ["-o", www + "/vga.html", "-n", "vga", "--vga", "doom", "xorg", "xclip"] + worker,
                  ["-o", www + "/pwa/index.html", "-n", "pwa", "--pwa", "fun"] + worker,
@@ -1642,6 +1643,14 @@ def main():
         assert "version: t1" in s.ok("kt info"), "в kt info нет версии"
         return "восстановление %.1f с, пояс %s" % (t, tz)
 
+    def small_ram():
+        # Загрузка с ядра. До patches/v86/25 initrd всегда лежал выше 64 МиБ.
+        t = s.open(base + "small.html")
+        kb = int(s.ok("head -1 /proc/meminfo").split()[1])
+        assert 0 < kb <= 32 * 1024, kb
+        assert s.ok("echo ok > /tmp/test && cat /tmp/test") == "ok\n"
+        return "загрузка %.1f с, Linux видит %d КиБ" % (t, kb)
+
     def pwa():
         # сборка сайта (--pwa): ставится приложением; со второго захода страница в Cache Storage, дальше переход -
         # условный запрос (304 - копия, 200 - новая копия), сервер пропал - копия
@@ -1701,7 +1710,8 @@ def main():
         ("чистый терминал после восстановления", clean_screen), ("kill kt-netd и агента", kill_server),
         ("один агент после kill", one_agent), ("повтор сегмента TCP", tcp_resend), ("снимки и коды выхода", snap_rules), ("kt reset", reset),
         ("Ctrl+Alt+End при мёртвом агенте", secret_reset), ("CTRL ALT END кнопками", secret_reset_keys), ("экран и doom", screen_doom), ("X на экране", screen_x), ("буфер обмена X", screen_clip), ("встраивание", embed), ("встраивание X", embed_x), ("бандл со снимком", snap_bundle),
-        ("память бандла со снимком", bundle_memory), ("приложение и запуск без сети", pwa),
+        ("память бандла со снимком", bundle_memory), ("загрузка с 32 МиБ", small_ram),
+        ("приложение и запуск без сети", pwa),
     ]
     try:
         for name, fn in tests:

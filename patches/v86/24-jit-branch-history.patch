@@ -1,0 +1,189 @@
+JIT учитывает переходы интерпретатора
+
+До компиляции запоминаем, в какие стороны шёл условный переход и возвращался
+ли косвенный переход в ту же страницу кода. По младшим битам физического адреса
+выбирается байт из таблицы на 256 КиБ. Совпадения и старые наблюдения меняют
+только выбор путей для компиляции.
+
+Для одной страницы и 32-битных переходов можно отложить неиспользованный путь.
+Условие проверяется при каждом выполнении. Первый же выход по отсутствующему
+ребру выставляет EIP и возвращает управление диспетчеру. Для косвенного перехода
+без местных целей пропускаем дополнительный поиск внутри текущего модуля.
+
+diff --git a/src/rust/jit.rs b/src/rust/jit.rs
+--- a/src/rust/jit.rs
++++ b/src/rust/jit.rs
+@@ -443,6 +443,33 @@
+     return -1;
+ }
+
++// A hint indexed by the low bits of the physical instruction address.
++// Bits 0/1 record fallthrough/taken, bit 2 an indirect transfer within
++// the same page. Collisions and old observations cannot cause execution
++// of stale code. The only choice is which paths to compile.
++const HISTORY_SIZE: usize = 1 << 18;
++static mut BRANCHES: [u8; HISTORY_SIZE] = [0; HISTORY_SIZE];
++
++#[inline(always)]
++pub unsafe fn record_branch(addr: u32, taken: bool) {
++    BRANCHES[addr as usize & (HISTORY_SIZE - 1)] |= 1 << taken as u32;
++}
++
++#[inline(always)]
++pub unsafe fn record_local(addr: u32) {
++    BRANCHES[addr as usize & (HISTORY_SIZE - 1)] |= 4;
++}
++
++fn stays_local(addr: u32) -> bool {
++    unsafe { BRANCHES[addr as usize & (HISTORY_SIZE - 1)] & 4 != 0 }
++}
++
++fn outcomes(addr: u32) -> u8 {
++    // A branch not observed at all (including forced compilation) gets both paths.
++    let mask = unsafe { BRANCHES[addr as usize & (HISTORY_SIZE - 1)] } & 3;
++    if mask == 0 || unsafe { MAX_PAGES } != 1 { 3 } else { mask }
++}
++
+ fn jit_find_basic_blocks(
+     ctx: &mut JitState,
+     entry_points: HashSet<i32>,
+@@ -653,7 +680,10 @@
+                     };
+
+                     dbg_assert!(has_next_instruction);
+-                    to_visit_stack.push(current_virt_addr);
++                    let seen = if is_32 { outcomes(addr_before_instruction) } else { 3 };
++                    if seen & 1 != 0 {
++                        to_visit_stack.push(current_virt_addr);
++                    }
+
+                     let next_block_addr = if is_near_end_of_page(current_address) {
+                         None
+@@ -664,15 +694,24 @@
+
+                     current_block.ty = BasicBlockType::ConditionalJump {
+                         next_block_addr,
+-                        next_block_branch_taken_addr: follow_jump(
+-                            jump_target,
+-                            ctx,
+-                            &mut pages,
+-                            &mut page_blacklist,
+-                            max_pages,
+-                            &mut marked_as_entry,
+-                            &mut to_visit_stack,
+-                        ),
++                        next_block_branch_taken_addr: if seen & 2 != 0 {
++                            follow_jump(
++                                jump_target,
++                                ctx,
++                                &mut pages,
++                                &mut page_blacklist,
++                                max_pages,
++                                &mut marked_as_entry,
++                                &mut to_visit_stack,
++                            )
++                        }
++                        else if (current_virt_addr ^ jump_target) & !0xfff == 0 {
++                            // If reached from another block or entry, directly reuse it.
++                            Some(current_address & !0xfff | (jump_target as u32 & 0xfff))
++                        }
++                        else {
++                            None
++                        },
+                         condition,
+                         jump_offset: offset,
+                         jump_offset_is_32: is_32,
+@@ -784,7 +823,8 @@
+         }
+     }
+
+-    // delete edges pointing to blocks that were dropped (currently only due to STI near the end of a page)
++    // Drop edges to omitted paths and STI near the page boundary. An absent edge
++    // exits with the correct EIP, so even the first unexpected branch is executable.
+     let known_addresses: HashSet<u32> = basic_blocks.keys().copied().collect();
+     for block in basic_blocks.values_mut() {
+         match &mut block.ty {
+@@ -1423,17 +1463,22 @@
+                         ctx.builder.br(ctx.exit_label);
+                     },
+                     BasicBlockType::AbsoluteEip => {
+-                        // Check if we can stay in this module, if not exit
+-                        codegen::gen_get_eip(ctx.builder);
+-                        ctx.builder.const_i32(wasm_table_index.to_u16() as i32);
+-                        ctx.builder.const_i32(state_flags.to_u32() as i32);
+-                        ctx.builder.call_fn3_ret("jit_find_cache_entry_in_page");
+-                        ctx.builder.tee_local(target_block);
+-                        ctx.builder.const_i32(0);
+-                        ctx.builder.ge_i32();
+-                        // TODO: Could make this unconditional by including exit_label in the main br_table
+-                        ctx.builder.br_if(main_loop_label);
+-
++                        // Most returns go to another module. Only pay for the extra
++                        // lookup if the interpreter observed a local transfer here.
++                        if stays_local(block.last_instruction_addr) {
++                            codegen::gen_get_eip(ctx.builder);
++                            ctx.builder.const_i32(wasm_table_index.to_u16() as i32);
++                            ctx.builder.const_i32(state_flags.to_u32() as i32);
++                            ctx.builder.call_fn3_ret("jit_find_cache_entry_in_page");
++                            ctx.builder.tee_local(target_block);
++                            ctx.builder.const_i32(0);
++                            ctx.builder.ge_i32();
++                            ctx.builder.br_if(main_loop_label);
++                        }
++                        else {
++                            codegen::gen_profiler_stat_increment(ctx.builder, stat::INDIRECT_JUMP);
++                            codegen::gen_profiler_stat_increment(ctx.builder, stat::INDIRECT_JUMP_NO_ENTRY);
++                        }
+                         codegen::gen_debug_track_jit_exit(ctx.builder, block.last_instruction_addr);
+                         ctx.builder.br(ctx.exit_label);
+                     },
+@@ -1729,7 +1774,15 @@
+                             else {
+                                 // target is outside of this module, update eip and exit
+                                 if is_first {
+-                                    ctx.builder.if_void();
++                                    let edge = if case == Case::BranchTaken { 2 } else { 1 };
++                                    if jump_offset_is_32
++                                        && outcomes(block.last_instruction_addr) & edge == 0
++                                    {
++                                        ctx.builder.if_void_hint(false);
++                                    }
++                                    else {
++                                        ctx.builder.if_void();
++                                    }
+                                 }
+
+                                 if case == Case::BranchTaken {
+diff --git a/src/rust/cpu/cpu.rs b/src/rust/cpu/cpu.rs
+--- a/src/rust/cpu/cpu.rs
++++ b/src/rust/cpu/cpu.rs
+@@ -3364,13 +3364,17 @@
+         run_instruction(opcode | (*is_32 as i32) << 8);
+         dbg_assert!(*prefixes == 0);
+
++        let same_page = Page::page_of(start_eip as u32) == Page::page_of(*instruction_pointer as u32);
+         if jit_block_boundary
+-            || Page::page_of(start_eip as u32) != Page::page_of(*instruction_pointer as u32)
++            || !same_page
+                 // Limit the number of iterations, as jumps within the same page are not counted as
+                 // block boundaries for the interpreter, but only on the next backwards jump
+             || (i >= INTERPRETER_ITERATION_LIMIT
+                 && (start_eip as u32) >= (*instruction_pointer as u32))
+         {
++            if same_page {
++                jit::record_local(phys_addr);
++            }
+             break;
+         }
+
+diff --git a/src/rust/cpu/misc_instr.rs b/src/rust/cpu/misc_instr.rs
+--- a/src/rust/cpu/misc_instr.rs
++++ b/src/rust/cpu/misc_instr.rs
+@@ -102,6 +102,7 @@
+     };
+ }
+ pub unsafe fn jmpcc32(condition: bool, imm32: i32) {
++    crate::jit::record_branch((*previous_ip ^ *eip_phys) as u32, condition);
+     if condition {
+         *instruction_pointer += imm32
+     };

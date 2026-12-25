@@ -1,0 +1,276 @@
+x87 без промежуточного буфера операнда
+
+В FLD и арифметике D8/DC с операндом в памяти JIT передаёт биты операнда
+напрямую после обычного проверенного чтения. Для FADDP/FMULP достаточно
+передать индекс регистра. Стек и арифметика остаются у прежних функций x87.
+
+Между f32/f64 и 80-битным форматом можно переставить биты, если значение
+нормальное и преобразование точное. При потере точности, переполнении, нуле,
+субнормальных числах, бесконечности и NaN работает SoftFloat.
+
+tests/jitx87.c сверяет биты с i386 при четырёх режимах округления и трёх точностях.
+
+diff --git a/src/rust/cpu/fpu.rs b/src/rust/cpu/fpu.rs
+--- a/src/rust/cpu/fpu.rs
++++ b/src/rust/cpu/fpu.rs
+@@ -82,6 +82,43 @@
+ pub unsafe fn fpu_get_sti_f64(mut i: i32) -> f64 {
+     i = i + *fpu_stack_ptr as i32 & 7;
+     f64::from_bits((*fpu_st.offset(i as isize)).to_f64())
++}
++
++// Preserve the x87 stack, exception handling and rounding. Pass the
++// operand to the old helpers inside v86, avoiding a scratch-memory round trip.
++#[no_mangle]
++pub unsafe fn fpu_mem32_jit(op: u32, bits: i32) {
++    fpu_mem_op(op, f32_to_f80(bits));
++}
++#[no_mangle]
++pub unsafe fn fpu_mem64_jit(op: u32, bits: u64) {
++    fpu_mem_op(op, f64_to_f80(bits));
++}
++
++// D8/DC ModRM.reg values. Use 8 for FLD. Comparisons still use the old path.
++#[inline(always)]
++unsafe fn fpu_mem_op(op: u32, x: F80) {
++    match op {
++        0 => fpu_fadd(0, x),
++        1 => fpu_fmul(0, x),
++        4 => fpu_fsub(0, x),
++        5 => fpu_fsubr(0, x),
++        6 => fpu_fdiv(0, x),
++        7 => fpu_fdivr(0, x),
++        8 => fpu_push(x),
++        _ => unreachable!(),
++    }
++}
++
++#[no_mangle]
++pub unsafe fn fpu_addp_jit(r: i32) {
++    fpu_fadd(r, fpu_get_sti(r));
++    fpu_pop();
++}
++#[no_mangle]
++pub unsafe fn fpu_mulp_jit(r: i32) {
++    fpu_fmul(r, fpu_get_sti(r));
++    fpu_pop();
+ }
+
+ #[no_mangle]
+diff --git a/src/rust/softfloat.rs b/src/rust/softfloat.rs
+--- a/src/rust/softfloat.rs
++++ b/src/rust/softfloat.rs
+@@ -102,20 +102,52 @@
+     }
+
+     pub fn of_f32(src: i32) -> F80 {
++        // A normal IEEE value converts exactly to an explicit leading bit.
++        let e = ((src >> 23) & 255) as u16;
++        if e > 0 && e < 255 {
++            return F80 {
++                mantissa: ((src as u64) << 40) | (1 << 63),
++                sign_exponent: ((src >> 16) as u16 & 0x8000) | (e + (0x3FFF - 127)),
++            };
++        }
+         let mut x = F80::ZERO;
+         unsafe { f32_to_extF80M(src, &mut x) };
+         x
+     }
+
+     pub fn of_f64(src: u64) -> F80 {
++        // A normal IEEE value converts exactly to an explicit leading bit.
++        let e = ((src >> 52) & 2047) as u16;
++        if e > 0 && e < 2047 {
++            return F80 {
++                mantissa: (src << 11) | (1 << 63),
++                sign_exponent: ((src >> 48) as u16 & 0x8000) | (e + (0x3FFF - 1023)),
++            };
++        }
+         let mut x = F80::ZERO;
+         unsafe { f64_to_extF80M(src, &mut x) };
+         x
+     }
+     fn of_f64x(src: f64) -> F80 { F80::of_f64(f64::to_bits(src)) }
+
+-    pub fn to_f32(&self) -> i32 { unsafe { extF80M_to_f32(self) } }
+-    pub fn to_f64(&self) -> u64 { unsafe { extF80M_to_f64(self) } }
++    pub fn to_f32(&self) -> i32 {
++        // Bypass rounding only if the result is normal, the integer bit is
++        // present and no precision would be discarded.
++        let e = (self.sign_exponent & 0x7fff) as i32 - (0x3fff - 127);
++        if e > 0 && e < 255 && self.mantissa & ((1 << 63) | ((1 << 40) - 1)) == 1 << 63 {
++            return (((self.sign_exponent & 0x8000) as i32) << 16) |
++                ((e as i32) << 23) | ((self.mantissa << 1) >> 41) as i32;
++        }
++        unsafe { extF80M_to_f32(self) }
++    }
++    pub fn to_f64(&self) -> u64 {
++        let e = (self.sign_exponent & 0x7fff) as i32 - (0x3fff - 1023);
++        if e > 0 && e < 2047 && self.mantissa & ((1 << 63) | ((1 << 11) - 1)) == 1 << 63 {
++            return (((self.sign_exponent & 0x8000) as u64) << 48) |
++                ((e as u64) << 52) | ((self.mantissa << 1) >> 12) as u64;
++        }
++        unsafe { extF80M_to_f64(self) }
++    }
+     fn to_f64x(&self) -> f64 { f64::from_bits(self.to_f64()) }
+
+     pub fn to_i32(&self) -> i32 { unsafe { extF80M_to_i32(self, softfloat_roundingMode, false) } }
+diff --git a/src/rust/jit_instructions.rs b/src/rust/jit_instructions.rs
+--- a/src/rust/jit_instructions.rs
++++ b/src/rust/jit_instructions.rs
+@@ -3678,10 +3678,10 @@
+     codegen::gen_set_reg8(ctx, regs::AL);
+ }
+
+-fn instr_group_D8_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte, op: &str) {
+-    ctx.builder.const_i32(0);
+-    codegen::gen_fpu_load_m32(ctx, modrm_byte);
+-    ctx.builder.call_fn3_i32_i64_i32(op)
++fn instr_group_D8_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte, op: i32) {
++    ctx.builder.const_i32(op);
++    codegen::gen_modrm_resolve_safe_read32(ctx, modrm_byte);
++    ctx.builder.call_fn2("fpu_mem32_jit");
+ }
+ fn instr_group_D8_reg_jit(ctx: &mut JitContext, r: u32, op: &str) {
+     ctx.builder.const_i32(0);
+@@ -3690,13 +3690,13 @@
+ }
+
+ pub fn instr_D8_0_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_D8_mem_jit(ctx, modrm_byte, "fpu_fadd")
++    instr_group_D8_mem_jit(ctx, modrm_byte, 0)
+ }
+ pub fn instr_D8_0_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_D8_reg_jit(ctx, r, "fpu_fadd")
+ }
+ pub fn instr_D8_1_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_D8_mem_jit(ctx, modrm_byte, "fpu_fmul")
++    instr_group_D8_mem_jit(ctx, modrm_byte, 1)
+ }
+ pub fn instr_D8_1_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_D8_reg_jit(ctx, r, "fpu_fmul")
+@@ -3718,33 +3718,32 @@
+     ctx.builder.call_fn2_i64_i32("fpu_fcomp")
+ }
+ pub fn instr_D8_4_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_D8_mem_jit(ctx, modrm_byte, "fpu_fsub")
++    instr_group_D8_mem_jit(ctx, modrm_byte, 4)
+ }
+ pub fn instr_D8_4_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_D8_reg_jit(ctx, r, "fpu_fsub")
+ }
+ pub fn instr_D8_5_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_D8_mem_jit(ctx, modrm_byte, "fpu_fsubr")
++    instr_group_D8_mem_jit(ctx, modrm_byte, 5)
+ }
+ pub fn instr_D8_5_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_D8_reg_jit(ctx, r, "fpu_fsubr")
+ }
+ pub fn instr_D8_6_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_D8_mem_jit(ctx, modrm_byte, "fpu_fdiv")
++    instr_group_D8_mem_jit(ctx, modrm_byte, 6)
+ }
+ pub fn instr_D8_6_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_D8_reg_jit(ctx, r, "fpu_fdiv")
+ }
+ pub fn instr_D8_7_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_D8_mem_jit(ctx, modrm_byte, "fpu_fdivr")
++    instr_group_D8_mem_jit(ctx, modrm_byte, 7)
+ }
+ pub fn instr_D8_7_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_D8_reg_jit(ctx, r, "fpu_fdivr")
+ }
+
+ pub fn instr16_D9_0_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    codegen::gen_fpu_load_m32(ctx, modrm_byte);
+-    ctx.builder.call_fn2_i64_i32("fpu_push");
++    instr_group_D8_mem_jit(ctx, modrm_byte, 8)
+ }
+ pub fn instr16_D9_0_reg_jit(ctx: &mut JitContext, r: u32) {
+     codegen::gen_fpu_get_sti(ctx, r);
+@@ -4019,10 +4018,10 @@
+     ctx.builder.call_fn1("fpu_fcomi");
+ }
+
+-fn instr_group_DC_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte, op: &str) {
+-    ctx.builder.const_i32(0);
+-    codegen::gen_fpu_load_m64(ctx, modrm_byte);
+-    ctx.builder.call_fn3_i32_i64_i32(op)
++fn instr_group_DC_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte, op: i32) {
++    ctx.builder.const_i32(op);
++    codegen::gen_modrm_resolve_safe_read64(ctx, modrm_byte);
++    ctx.builder.call_fn2_i32_i64("fpu_mem64_jit");
+ }
+ fn instr_group_DC_reg_jit(ctx: &mut JitContext, r: u32, op: &str) {
+     ctx.builder.const_i32(r as i32);
+@@ -4031,13 +4030,13 @@
+ }
+
+ pub fn instr_DC_0_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_DC_mem_jit(ctx, modrm_byte, "fpu_fadd")
++    instr_group_DC_mem_jit(ctx, modrm_byte, 0)
+ }
+ pub fn instr_DC_0_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_DC_reg_jit(ctx, r, "fpu_fadd")
+ }
+ pub fn instr_DC_1_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_DC_mem_jit(ctx, modrm_byte, "fpu_fmul")
++    instr_group_DC_mem_jit(ctx, modrm_byte, 1)
+ }
+ pub fn instr_DC_1_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_DC_reg_jit(ctx, r, "fpu_fmul")
+@@ -4059,33 +4058,32 @@
+     ctx.builder.call_fn2_i64_i32("fpu_fcomp")
+ }
+ pub fn instr_DC_4_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_DC_mem_jit(ctx, modrm_byte, "fpu_fsub")
++    instr_group_DC_mem_jit(ctx, modrm_byte, 4)
+ }
+ pub fn instr_DC_4_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_DC_reg_jit(ctx, r, "fpu_fsub")
+ }
+ pub fn instr_DC_5_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_DC_mem_jit(ctx, modrm_byte, "fpu_fsubr")
++    instr_group_DC_mem_jit(ctx, modrm_byte, 5)
+ }
+ pub fn instr_DC_5_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_DC_reg_jit(ctx, r, "fpu_fsubr")
+ }
+ pub fn instr_DC_6_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_DC_mem_jit(ctx, modrm_byte, "fpu_fdiv")
++    instr_group_DC_mem_jit(ctx, modrm_byte, 6)
+ }
+ pub fn instr_DC_6_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_DC_reg_jit(ctx, r, "fpu_fdiv")
+ }
+ pub fn instr_DC_7_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    instr_group_DC_mem_jit(ctx, modrm_byte, "fpu_fdivr")
++    instr_group_DC_mem_jit(ctx, modrm_byte, 7)
+ }
+ pub fn instr_DC_7_reg_jit(ctx: &mut JitContext, r: u32) {
+     instr_group_DC_reg_jit(ctx, r, "fpu_fdivr")
+ }
+
+ pub fn instr16_DD_0_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+-    codegen::gen_fpu_load_m64(ctx, modrm_byte);
+-    ctx.builder.call_fn2_i64_i32("fpu_push");
++    instr_group_DC_mem_jit(ctx, modrm_byte, 8)
+ }
+ pub fn instr16_DD_0_reg_jit(ctx: &mut JitContext, r: u32) {
+     codegen::gen_fn1_const(ctx.builder, "fpu_ffree", r);
+@@ -4180,13 +4178,13 @@
+     instr_group_DE_mem_jit(ctx, modrm_byte, "fpu_fadd")
+ }
+ pub fn instr_DE_0_reg_jit(ctx: &mut JitContext, r: u32) {
+-    instr_group_DE_reg_jit(ctx, r, "fpu_fadd")
++    codegen::gen_fn1_const(ctx.builder, "fpu_addp_jit", r);
+ }
+ pub fn instr_DE_1_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+     instr_group_DE_mem_jit(ctx, modrm_byte, "fpu_fmul")
+ }
+ pub fn instr_DE_1_reg_jit(ctx: &mut JitContext, r: u32) {
+-    instr_group_DE_reg_jit(ctx, r, "fpu_fmul")
++    codegen::gen_fn1_const(ctx.builder, "fpu_mulp_jit", r);
+ }
+ pub fn instr_DE_2_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte) {
+     codegen::gen_fpu_load_i16(ctx, modrm_byte);

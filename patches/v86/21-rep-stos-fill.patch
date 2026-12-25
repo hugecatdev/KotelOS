@@ -1,0 +1,118 @@
+REP STOS в пределах страницы
+
+У STOSW/STOSD с одинаковыми байтами, в том числе у обнуления страниц Linux, весь
+проверенный отрезок обрабатывает memory.fill. Для остальных значений это цикл
+записи слов или двойных слов. В обоих направлениях работа ограничена страницей
+обычной памяти. Один элемент на стыке страниц идёт через safe_write, как у MOVS,
+после него снова можно взять целую страницу.
+
+tests/jitstos.c сравнивает с i386 содержимое буфера, EDI, ECX, DF и адрес отказа.
+
+diff --git a/src/rust/cpu/string.rs b/src/rust/cpu/string.rs
+--- a/src/rust/cpu/string.rs
++++ b/src/rust/cpu/string.rs
+@@ -142,8 +142,9 @@
+
+     let is_aligned = (ds + src) & (size_bytes - 1) == 0 && (es + dst) & (size_bytes - 1) == 0;
+
+-    // unaligned movs is properly handled in the fast path
+-    let mut rep_fast = (instruction == Instruction::Movs || is_aligned)
++    // MOVS and STOS handle unaligned buffers up to a split element.
++    let unaligned_ok = matches!(instruction, Instruction::Movs | Instruction::Stos);
++    let mut rep_fast = (unaligned_ok || is_aligned)
+         && is_asize_32 // 16-bit address wraparound
+         && match rep {
+             Rep::NZ | Rep::Z => true,
+@@ -155,7 +156,7 @@
+     let mut skip_dirty_page = false;
+
+     let mut movs_into_svga_lfb = false;
+-    let mut movs_reenter_fast_path = false;
++    let mut reenter_fast_path = false;
+
+     let count_until_end_of_page = if rep_fast {
+         match instruction {
+@@ -227,10 +228,15 @@
+
+                 // In case the following page-boundary check fails, re-enter instruction after
+                 // one iteration of the slow path
+-                movs_reenter_fast_path = rep_fast;
++                reenter_fast_path = rep_fast;
+                 rep_fast = rep_fast
+                     && (phys_src & 0xFFF <= 0x1000 - size_bytes as u32)
+                     && (phys_dst & 0xFFF <= 0x1000 - size_bytes as u32);
++            },
++            Instruction::Stos => {
++                // A single element spanning two pages must use safe_write.
++                reenter_fast_path = rep_fast;
++                rep_fast = rep_fast && (phys_dst & 0xFFF) <= 0x1000 - size_bytes as u32;
+             },
+             _ => {},
+         }
+@@ -315,21 +321,38 @@
+                     i = count_until_end_of_page;
+                     break;
+                 },
+-                Instruction::Stos => match size {
+-                    Size::B => {
+-                        if direction == -1 {
+-                            phys_dst -= count_until_end_of_page - 1
++                Instruction::Stos => {
++                    // One checked page of ordinary RAM. With DF set, fill the same
++                    // range from its low end. EDI/ECX are updated below as usual.
++                    let n = count_until_end_of_page;
++                    let step = size_bytes as u32;
++                    if direction == -1 {
++                        phys_dst -= (n - 1) * step;
++                    }
++                    // Linux/i386 clears pages with REP STOSD. Use memory.fill for
++                    // any pattern of identical bytes, including all STOSB.
++                    let repeated = (src_val & 0xFF).wrapping_mul(0x01010101);
++                    if src_val == (repeated & size_mask) {
++                        memory::memset_no_mmap_or_dirty_check(phys_dst, src_val as u8, n * step);
++                    }
++                    else {
++                        // Pure store loops can be vectorised, also for unaligned buffers.
++                        match size {
++                            Size::W => {
++                                for j in 0..n {
++                                    memory::write16_no_mmap_or_dirty_check(phys_dst + j * 2, src_val);
++                                }
++                            },
++                            Size::D => {
++                                for j in 0..n {
++                                    memory::write32_no_mmap_or_dirty_check(phys_dst + j * 4, src_val);
++                                }
++                            },
++                            Size::B => unreachable!(),
+                         }
+-                        memory::memset_no_mmap_or_dirty_check(
+-                            phys_dst,
+-                            src_val as u8,
+-                            count_until_end_of_page,
+-                        );
+-                        i = count_until_end_of_page;
+-                        break;
+-                    },
+-                    Size::W => memory::write16_no_mmap_or_dirty_check(phys_dst, src_val),
+-                    Size::D => memory::write32_no_mmap_or_dirty_check(phys_dst, src_val),
++                    }
++                    i = n;
++                    break;
+                 },
+             };
+
+@@ -459,11 +482,11 @@
+                     (Rep::Z, Instruction::Scas) => src_val != dst_val || count == 0,
+                     (Rep::NZ, Instruction::Cmps) => src_val == dst_val || count == 0,
+                     (Rep::NZ, Instruction::Scas) => src_val == dst_val || count == 0,
+-                    (Rep::NZ | Rep::Z, Instruction::Movs) => {
++                    (Rep::NZ | Rep::Z, Instruction::Movs | Instruction::Stos) => {
+                         if count == 0 {
+                             true
+                         }
+-                        else if movs_reenter_fast_path {
++                        else if reenter_fast_path {
+                             *instruction_pointer = *previous_ip;
+                             true
+                         }
