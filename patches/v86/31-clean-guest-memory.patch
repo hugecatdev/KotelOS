@@ -1,0 +1,28 @@
+Чистая память гостя после распаковки initrd
+
+Перед созданием машины v86 уже мог распаковать initrd в той же памяти
+WebAssembly и вернуть временные буферы аллокатору. Оставшиеся байты
+попадали в память гостя, а на неиспользуемых страницах и в снимок.
+Проверяем только пересечение со старой частью памяти. Новые страницы
+WebAssembly уже нулевые. zero_memory из патча 07 пишет только туда,
+где остались данные.
+
+diff --git a/src/cpu.js b/src/cpu.js
+--- a/src/cpu.js
++++ b/src/cpu.js
+@@ -989,7 +989,14 @@
+
+     this.memory_size[0] = size;
+
+-    const memory_offset = this.allocate_memory(size);
++    // The allocator can reuse buffers from decompressing the kernel or
++    // initrd. Freshly grown WebAssembly pages are already zero.
++    const old_end = this.wasm_memory.buffer.byteLength;
++    const memory_offset = this.allocate_memory(size) >>> 0;
++    if(memory_offset < old_end)
++    {
++        this.zero_memory(0, Math.min(size, old_end - memory_offset));
++    }
+
+     this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, size);
+     this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, size >> 2);

@@ -1,0 +1,462 @@
+Снимки v86 без второй копии занятых страниц памяти
+
+При сохранении сначала строим карту ненулевых страниц. Затем группы соседних
+страниц копируются сразу в готовый снимок. В версии 6 номер буфера хранится
+отдельно от позиции поля. Буфер RAM можно записать последним, чтобы к моменту
+его чтения были известны расположение страниц и состояние устройств.
+
+При загрузке из zstd последним буфером читаем RAM прямо в отведённые страницы,
+через блок не больше 1 МиБ. Когда RAM идёт до карты, продолжает работать
+прежний способ с промежуточным буфером. В несжатом снимке достаточно вида
+на данные до конца set_state. Обнуляем только промежутки между восстановленными
+страницами. Проверка на нули пользуется SIMD, если он включён.
+
+Команда node tests/statecheck.cjs ПАПКА_ДО ПАПКА_ПОСЛЕ проверяет побайтное
+восстановление и совместимость со старой сборкой в обе стороны.
+
+diff --git a/src/cpu.js b/src/cpu.js
+--- a/src/cpu.js
++++ b/src/cpu.js
+@@ -451,7 +451,7 @@
+     }
+ };
+
+-CPU.prototype.get_state = function()
++CPU.prototype.get_state = function(memory = this.pack_memory())
+ {
+     var state = [];
+
+@@ -546,9 +546,8 @@
+     state[74] = this.fpu_dp_selector[0];
+     state[75] = this.fpu_opcode[0];
+
+-    const { packed_memory, bitmap } = this.pack_memory();
+-    state[77] = packed_memory;
+-    state[78] = new Uint8Array(bitmap.get_buffer());
++    state[77] = memory.packed_memory;
++    state[78] = new Uint8Array(memory.bitmap.get_buffer());
+
+     state[79] = this.devices.uart1;
+     state[80] = this.devices.uart2;
+@@ -624,7 +623,7 @@
+     return new Uint8Array(this.wasm_memory.buffer, this.get_ioapic_addr(), IOAPIC_STRUCT_SIZE);
+ };
+
+-CPU.prototype.set_state = function(state)
++CPU.prototype.set_state = function(state, read_memory = null)
+ {
+     this.memory_size[0] = state[0];
+
+@@ -745,8 +744,7 @@
+     if(state[88] !== undefined) this.mxcsr = state[88];
+
+     const bitmap = new Bitmap(state[78].buffer);
+-    const packed_memory = state[77];
+-    this.unpack_memory(bitmap, packed_memory);
++    this.unpack_memory(bitmap, state[77], read_memory);
+
+     this.update_state_flags();
+
+@@ -862,52 +860,77 @@
+     }
+ };
+
+-CPU.prototype.pack_memory = function()
++// Consecutive nonzero pages occupy one range in both RAM and the snapshot.
++// Keep the copy synchronous: the guest is stopped while the bitmap is in use.
++CPU.prototype.memory_ranges = function(bitmap, copy)
++{
++    const pages = this.mem8.length >>> 12;
++    let offset = 0;
++    let page = 0;
++    while(page < pages)
++    {
++        if(!bitmap.get(page))
++        {
++            page++;
++            continue;
++        }
++        const start = page++;
++        while(page < pages && bitmap.get(page)) page++;
++        const length = (page - start) * 4096;
++        copy(start * 4096, offset, length);
++        offset += length;
++    }
++};
++
++CPU.prototype.pack_memory = function(defer = false)
+ {
+     dbg_assert((this.mem8.length & 0xFFF) === 0);
+-
+-    const page_count = this.mem8.length >> 12;
+-    const nonzero_pages = [];
+-    for(let page = 0; page < page_count; page++)
+-    {
+-        if(!this.is_memory_zeroed(page << 12, 0x1000))
+-        {
+-            nonzero_pages.push(page);
+-        }
+-    }
+-
+-    const bitmap = new Bitmap(page_count);
+-    const packed_memory = new Uint8Array(nonzero_pages.length << 12);
+-
+-    for(const [i, page] of nonzero_pages.entries())
+-    {
+-        bitmap.set(page, 1);
+-
+-        const offset = page << 12;
+-        const page_contents = this.mem8.subarray(offset, offset + 0x1000);
+-        packed_memory.set(page_contents, i << 12);
+-    }
+-
+-    return { bitmap, packed_memory };
+-};
+-
+-CPU.prototype.unpack_memory = function(bitmap, packed_memory)
+-{
+-    this.zero_memory(0, this.memory_size[0]);
+-
+-    const page_count = this.memory_size[0] >> 12;
+-    let packed_page = 0;
+-
+-    for(let page = 0; page < page_count; page++)
+-    {
+-        if(bitmap.get(page))
+-        {
+-            const offset = packed_page << 12;
+-            const view = packed_memory.subarray(offset, offset + 0x1000);
+-            this.mem8.set(view, page << 12);
+-            packed_page++;
+-        }
+-    }
++    const pages = this.mem8.length >>> 12;
++    const bitmap = new Bitmap(pages);
++    let size = 0;
++    for(let page = 0; page < pages; page++)
++    {
++        if(!this.is_memory_zeroed(page * 4096, 4096))
++        {
++            bitmap.set(page, 1);
++            size += 4096;
++        }
++    }
++
++    // save_state knows the final destination only after serialising the metadata.
++    const packed_memory = defer ? null : new Uint8Array(size);
++    if(!defer) this.copy_memory(bitmap, packed_memory);
++    return { bitmap, size, packed_memory };
++};
++
++CPU.prototype.copy_memory = function(bitmap, packed)
++{
++    this.memory_ranges(bitmap, (addr, offset, length) =>
++    {
++        packed.set(this.mem8.subarray(addr, addr + length), offset);
++    });
++};
++
++CPU.prototype.unpack_memory = function(bitmap, packed_memory, read_memory = null)
++{
++    let end = 0;
++    this.memory_ranges(bitmap, (addr, offset, length) =>
++    {
++        // Only clear gaps. Overwriting a populated range already replaces all
++        // the bytes left by the previous machine.
++        if(addr > end) this.zero_memory(end, addr - end);
++        if(read_memory)
++        {
++            read_memory(addr, offset, length);
++        }
++        else
++        {
++            if(offset + length > packed_memory.length) throw new Error("Truncated RAM in state");
++            this.mem8.set(packed_memory.subarray(offset, offset + length), addr);
++        }
++        end = addr + length;
++    });
++    if(end < this.mem8.length) this.zero_memory(end, this.mem8.length - end);
+ };
+
+ CPU.prototype.reboot_internal = function()
+diff --git a/src/state.js b/src/state.js
+--- a/src/state.js
++++ b/src/state.js
+@@ -9,6 +9,9 @@
+ const STATE_INDEX_TOTAL_LEN = 2;
+ const STATE_INDEX_INFO_LEN = 3;
+ const STATE_INFO_BLOCK_START = 16;
++
++// CPU.get_state stores the packed pages at this index, regardless of buffer order.
++const STATE_RAM = 77;
+
+ const ZSTD_MAGIC = 0xFD2FB528;
+
+@@ -132,7 +135,11 @@
+ export function save_state(cpu)
+ {
+     var saved_buffers = [];
+-    var state = save_object(cpu, saved_buffers);
++    const memory = cpu.pack_memory(true);
++    var state = save_object(cpu.get_state(memory), saved_buffers);
++    // v6 refers to buffers by ID. Put RAM last so a streaming reader has
++    // the bitmap and device state before it starts decompressing pages.
++    state[STATE_RAM] = { "__state_type__": "Uint8Array", "buffer_id": saved_buffers.length };
+
+     var buffer_infos = [];
+     var total_buffer_size = 0;
+@@ -151,6 +158,10 @@
+         // align
+         total_buffer_size = total_buffer_size + 3 & ~3;
+     }
++
++    const ram_offset = total_buffer_size;
++    buffer_infos.push({ offset: ram_offset, length: memory.size });
++    total_buffer_size += memory.size;
+
+     var info_object = JSON.stringify({
+         "buffer_infos": buffer_infos,
+@@ -190,6 +201,8 @@
+         buffer_block.set(buffer, buffer_infos[i].offset);
+     }
+
++    cpu.copy_memory(memory.bitmap, buffer_block.subarray(ram_offset));
++
+     dbg_log("State: json size " + (info_block.byteLength >> 10) + "k");
+     dbg_log("State: Total buffers size " + (buffer_block.byteLength >> 10) + "k");
+
+@@ -240,70 +253,85 @@
+         return JSON.parse(info_block);
+     }
+
++    function restore_zstd(ctx)
++    {
++        new Uint8Array(cpu.wasm_memory.buffer, cpu.zstd_get_src_ptr(ctx) >>> 0, state.length).set(state);
++
++        // A read can grow wasm memory. Only use the borrowed view until
++        // the next read, and release it even if parsing or copying fails.
++        function read(length, consume)
++        {
++            const ptr = cpu.zstd_read(ctx, length);
++            if(!ptr) throw new StateLoadError("Incomplete zstd state");
++            try
++            {
++                return consume(new Uint8Array(cpu.wasm_memory.buffer, ptr >>> 0, length));
++            }
++            finally
++            {
++                cpu.zstd_read_free(ptr, length);
++            }
++        }
++
++        function read_into(dst, offset, length)
++        {
++            const CHUNK_SIZE = 1024 * 1024;
++            for(let i = 0; i < length; i += CHUNK_SIZE)
++            {
++                read(Math.min(length - i, CHUNK_SIZE), chunk => dst.set(chunk, offset + i));
++            }
++        }
++
++        const info_length = read(16, header => read_state_header(header, false));
++        const info = read(info_length, read_info_block);
++        const state_object = info["state"];
++        const buffer_infos = info["buffer_infos"];
++        const ram_id = state_object[STATE_RAM]["buffer_id"];
++        const buffers = [];
++        let position = STATE_INFO_BLOCK_START + info_length;
++        let read_memory = null;
++
++        for(const buffer_info of buffer_infos)
++        {
++            const padding = (position + 3 & ~3) - position;
++            if(padding) read(padding, () => {});
++
++            // Earlier v6 writers placed RAM before the bitmap. In that case
++            // keep buffering RAM just like the other device data.
++            if(buffers.length === ram_id && ram_id === buffer_infos.length - 1)
++            {
++                state_object[STATE_RAM] = null;
++                read_memory = (addr, offset, length) =>
++                {
++                    if(offset + length > buffer_info.length)
++                    {
++                        throw new StateLoadError("Truncated memory in state");
++                    }
++                    read_into(cpu.mem8, addr, length);
++                };
++                break;
++            }
++
++            const buffer = new Uint8Array(buffer_info.length);
++            read_into(buffer, 0, buffer.length);
++            buffers.push(buffer.buffer);
++            position += padding + buffer.length;
++        }
++
++        cpu.set_state(restore_buffers(state_object, buffers), read_memory);
++    }
++
+     if(new Uint32Array(state.buffer, 0, 1)[0] === ZSTD_MAGIC)
+     {
+         const ctx = cpu.zstd_create_ctx(state.length);
+-
+-        new Uint8Array(cpu.wasm_memory.buffer, cpu.zstd_get_src_ptr(ctx) >>> 0, state.length).set(state);
+-
+-        let ptr = cpu.zstd_read(ctx, 16);
+-        const header_block = new Uint8Array(cpu.wasm_memory.buffer, ptr >>> 0, 16);
+-        const info_block_len = read_state_header(header_block, false);
+-        cpu.zstd_read_free(ptr, 16);
+-
+-        ptr = cpu.zstd_read(ctx, info_block_len);
+-        const info_block_buffer = new Uint8Array(cpu.wasm_memory.buffer, ptr >>> 0, info_block_len);
+-        const info_block_obj = read_info_block(info_block_buffer);
+-        cpu.zstd_read_free(ptr, info_block_len);
+-
+-        let state_object = info_block_obj["state"];
+-        const buffer_infos = info_block_obj["buffer_infos"];
+-        const buffers = [];
+-
+-        let position = STATE_INFO_BLOCK_START + info_block_len;
+-
+-        for(const buffer_info of buffer_infos)
+-        {
+-            const front_padding = (position + 3 & ~3) - position;
+-            const CHUNK_SIZE = 1 * 1024 * 1024;
+-
+-            if(buffer_info.length > CHUNK_SIZE)
+-            {
+-                const ptr = cpu.zstd_read(ctx, front_padding) >>> 0;
+-                cpu.zstd_read_free(ptr, front_padding);
+-
+-                const buffer = new Uint8Array(buffer_info.length);
+-                buffers.push(buffer.buffer);
+-
+-                let have = 0;
+-                while(have < buffer_info.length)
+-                {
+-                    const remaining = buffer_info.length - have;
+-                    dbg_assert(remaining >= 0);
+-                    const to_read = Math.min(remaining, CHUNK_SIZE);
+-
+-                    const ptr = cpu.zstd_read(ctx, to_read);
+-                    buffer.set(new Uint8Array(cpu.wasm_memory.buffer, ptr >>> 0, to_read), have);
+-                    cpu.zstd_read_free(ptr, to_read);
+-
+-                    have += to_read;
+-                }
+-            }
+-            else
+-            {
+-                const ptr = cpu.zstd_read(ctx, front_padding + buffer_info.length);
+-                const offset = (ptr >>> 0) + front_padding;
+-                buffers.push(cpu.wasm_memory.buffer.slice(offset, offset + buffer_info.length));
+-                cpu.zstd_read_free(ptr, front_padding + buffer_info.length);
+-            }
+-
+-            position += front_padding + buffer_info.length;
+-        }
+-
+-        state_object = restore_buffers(state_object, buffers);
+-        cpu.set_state(state_object);
+-
+-        cpu.zstd_free_ctx(ctx);
++        try
++        {
++            restore_zstd(ctx);
++        }
++        finally
++        {
++            cpu.zstd_free_ctx(ctx);
++        }
+     }
+     else
+     {
+@@ -321,12 +349,20 @@
+         let buffer_block_start = STATE_INFO_BLOCK_START + info_block_len;
+         buffer_block_start = buffer_block_start + 3 & ~3;
+
+-        const buffers = buffer_infos.map(buffer_info => {
++        // The uncompressed image already contains all packed pages. Only
++        // device buffers need independent storage after set_state returns.
++        const ram_id = state_object[STATE_RAM]["buffer_id"];
++        state_object[STATE_RAM] = null;
++        const buffers = buffer_infos.map((buffer_info, id) => {
+             const offset = buffer_block_start + buffer_info.offset;
++            if(id === ram_id) return null;
+             return state.buffer.slice(offset, offset + buffer_info.length);
+         });
+
+         state_object = restore_buffers(state_object, buffers);
++        const ram = buffer_infos[ram_id];
++        const start = buffer_block_start + ram.offset;
++        state_object[STATE_RAM] = state.subarray(start, start + ram.length);
+         cpu.set_state(state_object);
+     }
+ }
+diff --git a/src/rust/cpu/memory.rs b/src/rust/cpu/memory.rs
+--- a/src/rust/cpu/memory.rs
++++ b/src/rust/cpu/memory.rs
+@@ -356,10 +356,23 @@
+ pub unsafe fn is_memory_zeroed(addr: u32, length: u32) -> bool {
+     dbg_assert!(addr % 8 == 0);
+     dbg_assert!(length % 8 == 0);
+-    for i in (addr..addr + length).step_by(8) {
+-        if *(mem8.offset(i as isize) as *const i64) != 0 {
++    let mut i = 0;
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    while length - i >= 64 {
++        use std::arch::wasm32::*;
++        let p = mem8.add((addr + i) as usize).cast::<v128>();
++        let lo = v128_or(v128_load(p), v128_load(p.add(1)));
++        let hi = v128_or(v128_load(p.add(2)), v128_load(p.add(3)));
++        if v128_any_true(v128_or(lo, hi)) {
+             return false;
+         }
++        i += 64;
++    }
++    while i < length {
++        if *mem8.add((addr + i) as usize).cast::<i64>() != 0 {
++            return false;
++        }
++        i += 8;
+     }
+     return true;
+ }
+diff --git a/src/rust/zstd.rs b/src/rust/zstd.rs
+--- a/src/rust/zstd.rs
++++ b/src/rust/zstd.rs
+@@ -44,14 +44,12 @@
+ pub unsafe fn zstd_create_ctx(src_size: u32) -> *mut ZstdContext {
+     let src = alloc::alloc(alloc::Layout::from_size_align(src_size as usize, 1).unwrap());
+     let ctx = ZSTD_createDStream();
+-    let result = alloc::alloc(alloc::Layout::new::<ZstdContext>()) as *mut ZstdContext;
+-    *result = ZstdContext {
++    Box::into_raw(Box::new(ZstdContext {
+         ctx,
+         src,
+         src_size,
+         src_pos: 0,
+-    };
+-    result
++    }))
+ }
+
+ #[no_mangle]
+@@ -59,12 +57,12 @@
+
+ #[no_mangle]
+ pub unsafe fn zstd_free_ctx(ctx: *mut ZstdContext) {
++    let ctx = Box::from_raw(ctx);
+     alloc::dealloc(
+-        (*ctx).src,
+-        alloc::Layout::from_size_align((*ctx).src_size as usize, 1).unwrap(),
++        ctx.src,
++        alloc::Layout::from_size_align(ctx.src_size as usize, 1).unwrap(),
+     );
+-    ZSTD_freeDStream((*ctx).ctx);
+-    std::ptr::drop_in_place(ctx);
++    ZSTD_freeDStream(ctx.ctx);
+ }
+
+ #[no_mangle]

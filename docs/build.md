@@ -31,12 +31,14 @@ scripts/build-virgl.sh          # virglrenderer и libepoxy в wasm + patches/vi
 python3 scripts/jdk8.py --cds   # архив классов CDS для jdk8: снимается в госте (после build.sh, потом build.sh ещё раз)
 python3 tests/run.py            # тесты моста в headless Chromium (--build - сначала собрать, -k имя - выборочно)
 python3 tests/jitcheck.py       # побайтная сверка программ i386 на хосте и под JIT гостя
+node tests/statecheck.cjs       # снимки v86 с разреженной, пустой и заполненной памятью, нужен node:zlib с zstd
 python3 tests/mpl.py            # matplotlib с patches/matplotlib.patch против исходного: те же картинки (--time - время кадров на хосте)
 ./release.py                    # бандлы сайта из bundles/ (python, standard, micro, xorg, dwm, sqlite, qt, greenos) -> site/ИМЯ/index.html
 python3 tests/shots.py          # снимки бандлов сайта для README -> docs/img/ (на ПК и телефоне, -l - список сцен)
 python3 scripts/wallpaper.py    # обои бандла dwm (кот в котле, прозрачный фон) -> bundles/dwm/logo.png
 python3 tests/mem.py site/standard/index.html  # память вкладки с бандлом (--save - всплеск при kt save, --profile папка - возврат из сохранения)
 python3 tests/bench.py vendor/v86 ПАПКА...     # скорость сборок v86: одни нагрузки в госте, время и процессор вкладки (-k имя, -n кругов)
+python3 tests/bench/state.py СТАРЫЙ_HTML НОВЫЙ_HTML  # скорость сохранения и восстановления снимков, оба HTML со встроенным снимком zstd
 ```
 
 - `build.sh` собирает репозиторий в `site/repo.new` и подменяет `site/repo` в
@@ -145,6 +147,25 @@ python3 tests/bench.py vendor/v86 ПАПКА...     # скорость сбор�
     initrd между областью распаковки ядра и памятью BIOS. Например,
     `python3 bundle.py --bare --cfg boot.mem=32 -o build/small.html`.
     Объём памяти должен вмещать ещё и распакованные файлы, и работающие программы.
+  - `26-jit-local-dispatch.patch` - при возврате или косвенном переходе JIT
+    сам проверяет страницу кода, модуль, режим процессора и точку входа.
+  - `27-rep-strings.patch` - поиск и сравнение в памяти через SIMD, чтение
+    последнего элемента страницы для REP LODS и ускоренное копирование
+    с перекрытием для REP MOVS. Проверка на i386 и в эмуляторе через
+    `python3 tests/jitcheck.py jitfn jitstring`.
+  - `28-jit-omit-unused.patch` - при записи модуля JIT пропускает ненужные
+    операции с сохранённым адресом страницы и поправляет смещения подсказок
+    для ветвлений.
+  - `29-state-memory.patch` - запись занятых страниц сразу в снимок и
+    восстановление из zstd блоками до 1 МиБ. Формат снимка остаётся v6.
+    Проверить совместимость в обе стороны можно командой
+    `node tests/statecheck.cjs ПАПКА_ДО ПАПКА_ПОСЛЕ`.
+  - `30-local-worklet.patch` - при открытии автономного HTML через `file:`
+    код AudioWorklet передаётся как `data:`. На сайте остаётся загрузка из Blob.
+  - `31-clean-guest-memory.patch` - перед запуском гостя очищает страницы
+    из буферов распаковки initrd, которые аллокатор повторно выделил под RAM.
+    Новые страницы WebAssembly уже нулевые. Проверка начальной памяти входит
+    в `node tests/statecheck.cjs`.
 
   Профили: `PROFILER=1 OUT=build/v86-prof scripts/build-v86.sh` - сборка со
   счётчиками JIT (в 2.6 раза медленнее), `python3 tests/jitprof.py БАНДЛ НАГРУЗКА` -

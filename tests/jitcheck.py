@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from run import Suite  # noqa: E402
 
-TESTS = ("jitstos", "jitsse", "jitx87", "jitpf", "jitflags", "jitfn")
+TESTS = ("jitstos", "jitstring", "jitsse", "jitx87", "jitpf", "jitflags", "jitfn")
 FLAGS = {"jitsse": ["-msse2"], "jitfn": ["-fno-inline"]}
 CC = ROOT / ".cache/i686-linux-musl-cross/bin/i686-linux-musl-gcc"
 

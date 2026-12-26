@@ -83,6 +83,28 @@ __asm__(".pushsection .text.jitbranch,\"ax\"\n"
         "ret\n"
         ".popsection\n");
 
+/* Один ret возвращает по одинаковому смещению на двух разных страницах.
+ * Сначала греем локальный путь. На второй странице проверяем и выбор
+ * модуля, и флаг переноса, оставленный общей подпрограммой. */
+extern uint32_t local_call(uint32_t s);
+extern uint32_t remote_call(uint32_t s);
+__asm__(".pushsection .text.jitreturn,\"ax\"\n"
+        ".balign 4096\n"
+        "local_call:\n"
+        "mov 4(%esp),%eax\n"
+        "call 1f\n"
+        "adc $17,%eax\n"
+        "ret\n"
+        "1: add %eax,%eax\n"
+        "ret\n"
+        ".balign 4096\n"
+        "remote_call:\n"
+        "mov 4(%esp),%eax\n"
+        "call 1b\n"
+        "adc $39,%eax\n"
+        "ret\n"
+        ".popsection\n");
+
 int main(void)
 {
     table[0] = mix, table[1] = add3, table[2] = rot, table[3] = sel;
@@ -106,6 +128,14 @@ int main(void)
     for (uint32_t i = 0; i < 2000000; i++)
         s = change_path(s, i < 1500000 ? 0 : i % 3);
     printf("change_path %08x\n", s);
+
+    for (uint32_t i = 0; i < 400000; i++) {
+        int remote = i >= 200000 && (i & 1);
+        uint32_t next = remote ? remote_call(s) : local_call(s);
+        if (next != s * 2 + (s >> 31) + (remote ? 39u : 17u)) return 1;
+        s = next;
+    }
+    printf("return_page %08x\n", s);
 
     /* сигналы посреди долгого цикла вызовов: обработчик на другой странице, возврат - в середину */
     struct itimerval it = {{0, 2000}, {0, 2000}};

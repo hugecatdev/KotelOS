@@ -1,9 +1,12 @@
-# питон целиком: CPython 3.12 с pip и numpy, IDLE, turtle и matplotlib с примерами, рабочий стол и терминал, ИИ-ассистент;
-# первый --prep строит кэш шрифтов matplotlib, без него первый import идёт минуту;
-# второй держит mpldemo открытым 120 с и закрывает его: в снимке остаются .pyc примера, backend_agg и kt
+# CPython 3.12 с pip и NumPy, IDLE, Turtle и Matplotlib с примерами, рабочий стол, терминал и ИИ-ассистент.
+# В снимке сохраняем кэш шрифтов и байткод Turtle и turtledemo вместе с исходниками.
+# Создание __pycache__ меняет время каталога стандартной библиотеки. Короткий запуск Python
+# даёт pyzygote перечитать модули ещё при сборке, отдельно от запуска графического демо.
+# Для прогрева TkAgg достаточно отрисовать первый график и закрыть окно.
 --snap --cfg boot.mem=384
---prep "python3 -c 'import matplotlib.pyplot'"
---prep "python3 -c 'from mpldemo.__main__ import Demo; d = Demo(); d.root.after(120000, d.root.destroy); d.root.mainloop()'"
+--prep "python3 -c 'import matplotlib.pyplot, turtle, turtledemo.__main__'"
+--prep "python3 -c pass"
+--prep "python3 -c 'from mpldemo.__main__ import Demo; d = Demo(); d.canvas.draw(); d.root.destroy()'"
 fun nano htop tmux curl wget pack notify kt-share ai
 python3 python3-sqlite python3-curses pip pyzygote python-requests python-numpy
 python-tkinter python-idle python-turtle python-turtledemo

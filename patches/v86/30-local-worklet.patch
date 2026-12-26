@@ -1,0 +1,33 @@
+Загрузка AudioWorklet в автономном HTML
+
+При открытии сборки с диска в Chromium addModule отклоняет адрес blob:null.
+Для file: передаём уже встроенный в v86 код модуля как data URL. На сайте
+и в установленном приложении остаётся прежняя загрузка из Blob.
+
+diff --git a/src/browser/speaker.js b/src/browser/speaker.js
+--- a/src/browser/speaker.js
++++ b/src/browser/speaker.js
+@@ -757,8 +757,12 @@
+         worklet_code = "var DEBUG = true;\n" + worklet_code;
+     }
+
+-    var worklet_blob = new Blob([worklet_code], { type: "application/javascript" });
+-    var worklet_url = URL.createObjectURL(worklet_blob);
++    // A standalone HTML file has an opaque origin in Chromium. Its blob:null
++    // URL cannot be loaded by the audio worklet. Keep the module inline there.
++    const local_file = window.location.protocol === "file:";
++    const worklet_url = local_file ?
++        "data:application/javascript;charset=utf-8," + encodeURIComponent(worklet_code) :
++        URL.createObjectURL(new Blob([worklet_code], { type: "application/javascript" }));
+
+     /** @type {AudioWorkletNode} */
+     this.node_processor = null;
+@@ -771,7 +775,7 @@
+         .addModule(worklet_url)
+         .then(() =>
+     {
+-        URL.revokeObjectURL(worklet_url);
++        if(!local_file) URL.revokeObjectURL(worklet_url);
+
+         this.node_processor = new AudioWorkletNode(this.audio_context, "dac-processor",
+         {

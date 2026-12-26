@@ -1,0 +1,137 @@
+Убрать лишние инструкции из готовых модулей JIT
+
+Патч 17 помнит проверенную страницу и перевод адреса до конца блока.
+Если обращения к сохранённому адресу так и не было, можно убрать и заполнение
+ячейки, и её сброс. Вместо NOP пропускаем эти участки при сборке модуля.
+Внутри пропуска нет переходов. Для подсказок ветвления вычитаем пропущенные
+байты из смещений, сами переходы WebAssembly адресуются глубиной вложенности.
+
+diff --git a/src/rust/codegen.rs b/src/rust/codegen.rs
+--- a/src/rust/codegen.rs
++++ b/src/rust/codegen.rs
+@@ -658,7 +658,7 @@
+     host: WasmLocal,
+     write: bool,
+     // The code that has filled the slot and that no access has used yet (ranges of the function
+-    // body): if none does, it is replaced with nops when the slot is dropped, so only accesses
++    // body): if none does, it is omitted when the slot is dropped, so only accesses
+     // that are followed by another one pay for the slot
+     unused: Vec<(u32, u32)>,
+ }
+@@ -674,7 +674,7 @@
+     for i in 0..ctx.mem_slots.len() {
+         if let Some(slot) = ctx.mem_slots[i].take() {
+             for (from, to) in slot.unused {
+-                ctx.builder.replace_with_nops(from, to);
++                ctx.builder.omit(from, to);
+             }
+             ctx.builder.free_local_i64(slot.page);
+             ctx.builder.free_local(slot.host);
+@@ -781,9 +781,13 @@
+ /// only good for this access
+ fn gen_mem_access_slow(ctx: &mut JitContext) {
+     for i in 0..ctx.mem_slots.len() {
+-        if let Some(slot) = &ctx.mem_slots[i] {
++        if let Some(slot) = &mut ctx.mem_slots[i] {
++            // Just like a fill, this invalidation only matters if a later
++            // access can read the slot before the end of this block.
++            let from = ctx.builder.instruction_body_length();
+             ctx.builder.const_i64(MEM_SLOT_POISON);
+             ctx.builder.set_local_i64(&slot.page);
++            slot.unused.push((from, ctx.builder.instruction_body_length()));
+         }
+     }
+     ctx.mem_calls = ctx.builder.call_count();
+diff --git a/src/rust/wasmgen/wasm_builder.rs b/src/rust/wasmgen/wasm_builder.rs
+--- a/src/rust/wasmgen/wasm_builder.rs
++++ b/src/rust/wasmgen/wasm_builder.rs
+@@ -77,6 +77,8 @@
+     // written as the custom section metadata.code.branch_hint: the optimising compiler of the
+     // engine moves unlikely paths out of line and spills registers there, not on the fast path
+     branch_hints: Vec<(u32, bool)>,
++    // Disjoint ranges of dead instructions. Keep builder offsets stable until finish().
++    omitted: Vec<(u32, u32)>,
+
+     // number of calls generated so far (codegen::MemSlot: a call may change the tlb)
+     call_count: u32,
+@@ -128,6 +130,7 @@
+             output: Vec::with_capacity(256),
+             instruction_body: Vec::with_capacity(256),
+             branch_hints: Vec::new(),
++            omitted: Vec::new(),
+             call_count: 0,
+
+             idx_import_table_size: 0,
+@@ -174,6 +177,7 @@
+         self.set_import_count(0);
+         self.instruction_body.clear();
+         self.branch_hints.clear();
++        self.omitted.clear();
+         self.free_locals_i32.clear();
+         self.free_locals_i64.clear();
+         self.local_count = 0;
+@@ -191,6 +195,8 @@
+         self.write_function_section();
+         self.write_export_section();
+
++        // Slots are dropped in register order, not instruction order.
++        self.omitted.sort_unstable();
+         if !self.branch_hints.is_empty() {
+             // custom section: name, vec(function index, vec(offset from the start of the body
+             // (the locals), size of the hint, hint))
+@@ -204,8 +210,19 @@
+             write_leb_u32(&mut section, self.branch_hints.len() as u32);
+             // locals are written below as: number of groups, then (count, type) for each group
+             let locals_size = 1 + 2 * self.local_groups().len() as u32;
++            // Only branch hints use byte offsets. Branches themselves use label depths.
++            let mut ranges = self.omitted.iter().peekable();
++            let mut removed = 0;
+             for &(offset, likely) in &self.branch_hints {
+-                write_leb_u32(&mut section, locals_size + offset);
++                while let Some(&&(from, to)) = ranges.peek() {
++                    if offset < from {
++                        break;
++                    }
++                    dbg_assert!(offset >= to);
++                    removed += to - from;
++                    ranges.next();
++                }
++                write_leb_u32(&mut section, locals_size + offset - removed);
+                 section.push(1);
+                 section.push(likely as u8);
+             }
+@@ -246,7 +263,16 @@
+             self.output.push(local_type);
+         }
+
+-        self.output.append(&mut self.instruction_body);
++        let body = &mut self.instruction_body;
++        self.output.reserve(body.len());
++        let mut start = 0;
++        for &(from, to) in &self.omitted {
++            dbg_assert!(start <= from && from < to);
++            self.output.extend_from_slice(&body[start as usize..from as usize]);
++            start = to;
++        }
++        self.output.extend_from_slice(&body[start as usize..]);
++        body.clear();
+
+         self.output.push(op::OP_END);
+
+@@ -1003,12 +1029,10 @@
+         self.instruction_body.push(op::OP_BR);
+         self.write_label(label);
+     }
+-    /// Replace a part of the function body with nops. The part has to leave the stack as it
+-    /// found it, except for a tee_local, and nothing may read what it has set
+-    pub fn replace_with_nops(&mut self, from: u32, to: u32) {
+-        for b in &mut self.instruction_body[from as usize..to as usize] {
+-            *b = op::OP_NOP;
+-        }
++    /// Omit a stack-neutral sequence whose results are never used. Ranges
++    /// must be disjoint and must not contain branch hints or control flow.
++    pub fn omit(&mut self, from: u32, to: u32) {
++        self.omitted.push((from, to));
+     }
+     /// br out of the n-th enclosing block (0: the innermost)
+     pub fn br_outer(&mut self, n: u32) {

@@ -1,0 +1,277 @@
+REP SCAS, CMPS, LODS и перекрывающиеся MOVS по страницам памяти
+
+Внутри проверенных страниц оперативной памяти SCAS и CMPS сравнивают по
+16 байт через SIMD. Последний элемент обрабатывается обычным сравнением,
+которое выставляет все флаги. Без SIMD остаётся поэлементный цикл. Для LODS
+достаточно прочитать последнее значение на каждой странице.
+
+Если MOVS читает только что записанные элементы, повторяем начало буфера
+(конец при DF=1), удваивая готовый фрагмент. При частичном перекрытии
+отдельных элементов сохраняем порядок чтения и записи x86.
+
+Элемент на стыке страниц проходит обычные проверки и обработку отказов.
+При повторе с обеих сторон учитываются границы страниц. Для ввода-вывода
+и отображённых устройств группировка операций не применяется.
+
+tests/jitstring.c проверяет обе стороны, размеры 1, 2 и 4, флаги, счётчик,
+регистры адресов и возобновление после страничного отказа.
+
+diff --git a/src/rust/cpu/string.rs b/src/rust/cpu/string.rs
+--- a/src/rust/cpu/string.rs
++++ b/src/rust/cpu/string.rs
+@@ -54,6 +54,79 @@
+     NZ,
+ }
+
++// REP MOVS reads the value written by an earlier iteration if the ranges
++// overlap in the direction of travel. For whole-element distances the
++// result repeats the original prefix (suffix with DF). Each copy can use
++// the pattern already written, without revisiting the guest page tables.
++unsafe fn repeat_pattern(src: u32, dst: u32, len: u32, backwards: bool) {
++    let distance = src.abs_diff(dst);
++    dbg_assert!(distance > 0 && distance < len);
++    if distance == 1 {
++        let first = if backwards { src + len - 1 } else { src };
++        memory::memset_no_mmap_or_dirty_check(dst, memory::read8_no_mmap_check(first) as u8, len);
++        return;
++    }
++    let mut done = 0;
++    while done < len {
++        let n = (len - done).min(distance + done);
++        if backwards {
++            memory::memcpy_no_mmap_or_dirty_check(src + len - n, dst + len - done - n, n);
++        }
++        else {
++            memory::memcpy_no_mmap_or_dirty_check(src, dst + done, n);
++        }
++        done += n;
++    }
++}
++
++// Skip only elements which would continue the comparison. The scalar
++// instruction handles the final element and sets all x86 arithmetic flags.
++// Both operands have already been checked up to their page boundaries.
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(always)]
++unsafe fn compare_prefix(
++    src: u32,
++    dst: u32,
++    count: u32,
++    width: u32,
++    backwards: bool,
++    repeat_equal: bool,
++    scan: Option<i32>,
++) -> u32 {
++    use std::arch::wasm32::*;
++    let lanes = 16 / width;
++    let needle = scan.map(|eax| match width {
++        1 => i8x16_splat(eax as i8),
++        2 => i16x8_splat(eax as i16),
++        _ => i32x4_splat(eax),
++    });
++    let mut i = 0;
++    while count - i >= lanes {
++        let offset = if backwards {
++            ((i + lanes - 1) * width).wrapping_neg()
++        }
++        else {
++            i * width
++        };
++        let right = v128_load(memory::mem8.add(dst.wrapping_add(offset) as usize).cast());
++        let left = needle.unwrap_or_else(|| {
++            v128_load(memory::mem8.add(src.wrapping_add(offset) as usize).cast())
++        });
++        let equal = match width {
++            1 => i8x16_eq(left, right),
++            2 => i16x8_eq(left, right),
++            _ => i32x4_eq(left, right),
++        };
++        let mask = i8x16_bitmask(if repeat_equal { v128_not(equal) } else { equal });
++        if mask != 0 {
++            let bytes = if backwards { mask.leading_zeros() } else { mask.trailing_zeros() };
++            return i + bytes / width;
++        }
++        i += lanes;
++    }
++    i.min(count - 1)
++}
++
+ // We implement all string instructions here and rely on the inliner on doing its job of optimising
+ // away anything known at compile time (check with `wasm-dis build/v86.wasm`)
+ #[inline(always)]
+@@ -140,23 +213,25 @@
+         _ => 0,
+     };
+
+-    let is_aligned = (ds + src) & (size_bytes - 1) == 0 && (es + dst) & (size_bytes - 1) == 0;
+-
+-    // MOVS and STOS handle unaligned buffers up to a split element.
+-    let unaligned_ok = matches!(instruction, Instruction::Movs | Instruction::Stos);
+-    let mut rep_fast = (unaligned_ok || is_aligned)
+-        && is_asize_32 // 16-bit address wraparound
+-        && match rep {
+-            Rep::NZ | Rep::Z => true,
+-            Rep::None => false,
+-        };
++    let mut rep_fast = is_asize_32 && !matches!(rep, Rep::None);
++    if matches!(instruction, Instruction::Ins | Instruction::Outs) {
++        rep_fast &= ((ds + src) | (es + dst)) & (size_bytes - 1) == 0;
++    }
++
++    // Check linear offsets first. A split element needs both pages and
++    // must use the ordinary fault and access order. Resume on the next
++    // element, which may once again be part of a long span in RAM.
++    let split = |addr: i32| (addr & 0xFFF) > 0x1000 - size_bytes;
++    let reenter_fast_path = rep_fast
++        && (split(es + dst) || (instruction != Instruction::Scas && split(ds + src)));
++    rep_fast &= !reenter_fast_path;
+
+     let mut phys_dst = 0;
+     let mut phys_src = 0;
+-    let mut skip_dirty_page = false;
+-
++    let mut skip_dirty_page = true;
++
++    let mut overlap = false;
+     let mut movs_into_svga_lfb = false;
+-    let mut reenter_fast_path = false;
+
+     let count_until_end_of_page = if rep_fast {
+         match instruction {
+@@ -179,7 +254,6 @@
+                 let addr = return_on_pagefault!(translate_address_read(es + dst));
+                 rep_fast = rep_fast && !memory::in_mapped_range(addr);
+                 phys_dst = addr;
+-                skip_dirty_page = true;
+             },
+             _ => {},
+         };
+@@ -209,36 +283,10 @@
+             },
+         );
+
+-        match instruction {
+-            Instruction::Movs => {
+-                let c = count_until_end_of_page * size_bytes as u32;
+-
+-                let overlap_interferes = if phys_src < phys_dst {
+-                    // backward moves may overlap at the front of the destination string
+-                    phys_dst - phys_src < c && direction == 1
+-                }
+-                else if phys_src > phys_dst {
+-                    // forward moves may overlap at the front of the source string
+-                    phys_src - phys_dst < c && direction == -1
+-                }
+-                else {
+-                    false
+-                };
+-                rep_fast = rep_fast && !overlap_interferes;
+-
+-                // In case the following page-boundary check fails, re-enter instruction after
+-                // one iteration of the slow path
+-                reenter_fast_path = rep_fast;
+-                rep_fast = rep_fast
+-                    && (phys_src & 0xFFF <= 0x1000 - size_bytes as u32)
+-                    && (phys_dst & 0xFFF <= 0x1000 - size_bytes as u32);
+-            },
+-            Instruction::Stos => {
+-                // A single element spanning two pages must use safe_write.
+-                reenter_fast_path = rep_fast;
+-                rep_fast = rep_fast && (phys_dst & 0xFFF) <= 0x1000 - size_bytes as u32;
+-            },
+-            _ => {},
++        if rep_fast && instruction == Instruction::Movs && !movs_into_svga_lfb {
++            let length = count_until_end_of_page * size_bytes as u32;
++            overlap = phys_src.abs_diff(phys_dst) < length
++                && if direction == 1 { phys_src < phys_dst } else { phys_src > phys_dst };
+         }
+
+         count_until_end_of_page
+@@ -257,6 +305,28 @@
+         let mut rep_cmp_finished = false;
+
+         let mut i = 0;
++        if instruction == Instruction::Lods {
++            // Only the last read in a checked RAM page is observable.
++            i = count_until_end_of_page - 1;
++            phys_src = phys_src.wrapping_add(i.wrapping_mul(increment as u32));
++        }
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        if matches!(instruction, Instruction::Scas | Instruction::Cmps) {
++            i = compare_prefix(
++                phys_src,
++                phys_dst,
++                count_until_end_of_page,
++                size_bytes as u32,
++                direction == -1,
++                matches!(rep, Rep::Z),
++                (instruction == Instruction::Scas).then_some(data),
++            );
++            let skip = i.wrapping_mul(increment as u32);
++            if instruction == Instruction::Cmps {
++                phys_src = phys_src.wrapping_add(skip);
++            }
++            phys_dst = phys_dst.wrapping_add(skip);
++        }
+         while i < count_until_end_of_page {
+             i += 1;
+
+@@ -299,12 +369,29 @@
+                     Size::W => memory::write16_no_mmap_or_dirty_check(phys_dst, src_val),
+                     Size::D => memory::write32_no_mmap_or_dirty_check(phys_dst, src_val),
+                 },
++                // A partial overlap between two elements is not periodic.
++                // Keep the x86 read-before-write order inside the checked page.
++                Instruction::Movs if overlap && phys_src.abs_diff(phys_dst) % size_bytes as u32 != 0 => {
++                    match size {
++                        Size::W => memory::write16_no_mmap_or_dirty_check(phys_dst, src_val),
++                        Size::D => memory::write32_no_mmap_or_dirty_check(phys_dst, src_val),
++                        Size::B => unreachable!(),
++                    }
++                },
+                 Instruction::Movs => {
+                     if direction == -1 {
+                         phys_src -= (count_until_end_of_page - 1) * size_bytes as u32;
+                         phys_dst -= (count_until_end_of_page - 1) * size_bytes as u32;
+                     }
+-                    if movs_into_svga_lfb {
++                    if overlap {
++                        repeat_pattern(
++                            phys_src,
++                            phys_dst,
++                            count_until_end_of_page * size_bytes as u32,
++                            direction == -1,
++                        );
++                    }
++                    else if movs_into_svga_lfb {
+                         memory::memcpy_into_svga_lfb(
+                             phys_src,
+                             phys_dst,
+@@ -482,23 +569,15 @@
+                     (Rep::Z, Instruction::Scas) => src_val != dst_val || count == 0,
+                     (Rep::NZ, Instruction::Cmps) => src_val == dst_val || count == 0,
+                     (Rep::NZ, Instruction::Scas) => src_val == dst_val || count == 0,
+-                    (Rep::NZ | Rep::Z, Instruction::Movs | Instruction::Stos) => {
+-                        if count == 0 {
+-                            true
+-                        }
+-                        else if reenter_fast_path {
+-                            *instruction_pointer = *previous_ip;
+-                            true
+-                        }
+-                        else {
+-                            false
+-                        }
+-                    },
+                     _ => count == 0,
+                 },
+                 Rep::None => true,
+             };
+
++            if !finished && reenter_fast_path {
++                *instruction_pointer = *previous_ip;
++                break;
++            }
+             if finished {
+                 match instruction {
+                     Instruction::Scas | Instruction::Cmps => match size {

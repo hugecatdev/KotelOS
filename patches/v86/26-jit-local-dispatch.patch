@@ -1,0 +1,178 @@
+Возврат и косвенный переход внутри модуля без вызова функции v86
+
+На путях, выбранных патчем 24, JIT сам читает tlb_code по текущему EIP.
+Индекс модуля и флаги процессора проверяются одним чтением i32. Смещения
+полей проверяются при сборке, четвёртый байт инициализируется нулём.
+Отсутствие страницы, несовпадение ключа и пропуск в таблице входов ведут
+к обычному выходу. При следующем переходе указатель читается заново.
+
+tests/jitfn.c прогревает локальный возврат и затем чередует адреса возврата
+с одинаковым смещением на разных страницах, проверяя результат и перенос.
+
+diff --git a/src/rust/cpu/cpu.rs b/src/rust/cpu/cpu.rs
+--- a/src/rust/cpu/cpu.rs
++++ b/src/rust/cpu/cpu.rs
+@@ -350,9 +350,13 @@
+ // used for restoring the state
+ pub static mut tsc_offset: u64 = 0;
+
++// gen_local_dispatch loads the module index and flags as one little-endian
++// i32. Name and initialise the last byte so the load never reads padding.
++#[repr(C, align(4))]
+ pub struct Code {
+     pub wasm_table_index: jit::WasmTableIndex,
+     pub state_flags: CachedStateFlags,
++    pub reserved: u8,
+     pub state_table: [u16; 0x1000],
+ }
+
+diff --git a/src/rust/jit.rs b/src/rust/jit.rs
+--- a/src/rust/jit.rs
++++ b/src/rust/jit.rs
+@@ -383,7 +383,6 @@
+ }
+
+ pub fn jit_find_cache_entry(phys_address: u32, state_flags: CachedStateFlags) -> CachedCode {
+-    // TODO: dedup with jit_find_cache_entry_in_page?
+     // NOTE: This is currently only used for invariant/missed-entry-point checking
+     let ctx = get_jit_state();
+
+@@ -410,37 +409,6 @@
+     }
+
+     return CachedCode::NONE;
+-}
+-
+-#[no_mangle]
+-pub fn jit_find_cache_entry_in_page(
+-    virt_address: u32,
+-    wasm_table_index: WasmTableIndex,
+-    state_flags: u32,
+-) -> i32 {
+-    // TODO: generate code for this
+-    profiler::stat_increment(stat::INDIRECT_JUMP);
+-
+-    let state_flags = CachedStateFlags::of_u32(state_flags);
+-
+-    unsafe {
+-        match cpu::tlb_code[(virt_address >> 12) as usize] {
+-            None => {},
+-            Some(c) => {
+-                let c = c.as_ref();
+-                if state_flags == c.state_flags && wasm_table_index == c.wasm_table_index {
+-                    let state = c.state_table[virt_address as usize & 0xFFF];
+-                    if state != u16::MAX {
+-                        return state.into();
+-                    }
+-                }
+-            },
+-        }
+-    }
+-
+-    profiler::stat_increment(stat::INDIRECT_JUMP_NO_ENTRY);
+-
+-    return -1;
+ }
+
+ // A hint indexed by the low bits of the physical instruction address.
+@@ -1251,6 +1219,7 @@
+                 let mut c = NonNull::new_unchecked(Box::into_raw(Box::new(cpu::Code {
+                     wasm_table_index: info.wasm_table_index,
+                     state_flags: info.state_flags,
++                    reserved: 0,
+                     state_table,
+                 })));
+                 cpu::tlb_code[virt_page.to_u32() as usize] = Some(c);
+@@ -1270,6 +1239,62 @@
+         dbg_assert!(state != u16::MAX);
+         c.state_table[addr as usize] = state;
+     }
++}
++
++// Look up the current EIP in the live code TLB on every transfer. A hint
++// decides only whether to emit this code. Neither a page pointer nor the
++// result of a previous lookup may be kept across calls or invalidations.
++fn gen_local_dispatch(
++    builder: &mut WasmBuilder,
++    main_loop: Label,
++    target: &WasmLocal,
++    module: WasmTableIndex,
++    flags: CachedStateFlags,
++) {
++    use crate::cpu::cpu::Code;
++    use std::mem::offset_of;
++
++    const _: () = {
++        assert!(offset_of!(Code, wasm_table_index) == 0);
++        assert!(offset_of!(Code, state_flags) == 2);
++        assert!(offset_of!(Code, reserved) == 3);
++        assert!(offset_of!(Code, state_table) == 4);
++    };
++
++    let miss = builder.block_void();
++    codegen::gen_get_eip(builder);
++    let eip = builder.tee_new_local();
++    // In wasm32 each Option<NonNull<Code>> is one pointer. None is zero.
++    builder.const_i32(12);
++    builder.shr_u_i32();
++    builder.const_i32(2);
++    builder.shl_i32();
++    builder.load_aligned_i32(&raw const cpu::tlb_code as u32);
++    let code = builder.tee_new_local();
++    builder.eqz_i32();
++    builder.br_if_hint(miss, false);
++
++    builder.get_local(&code);
++    builder.load_aligned_i32(0);
++    builder.const_i32(module.to_u16() as i32 | (flags.to_u32() << 16) as i32);
++    builder.ne_i32();
++    builder.br_if_hint(miss, false);
++
++    builder.get_local(&code);
++    builder.get_local(&eip);
++    builder.const_i32(0xFFF);
++    builder.and_i32();
++    builder.const_i32(1);
++    builder.shl_i32();
++    builder.add_i32();
++    builder.load_aligned_u16(offset_of!(Code, state_table) as u32);
++    builder.tee_local(target);
++    builder.const_i32(u16::MAX as i32);
++    builder.ne_i32();
++    builder.br_if_hint(main_loop, true);
++    builder.free_local(eip);
++    builder.free_local(code);
++    builder.block_end(); // miss: use the normal module exit
+ }
+
+ fn jit_generate_module(
+@@ -1465,20 +1490,17 @@
+                     BasicBlockType::AbsoluteEip => {
+                         // Most returns go to another module. Only pay for the extra
+                         // lookup if the interpreter observed a local transfer here.
++                        codegen::gen_profiler_stat_increment(ctx.builder, stat::INDIRECT_JUMP);
+                         if stays_local(block.last_instruction_addr) {
+-                            codegen::gen_get_eip(ctx.builder);
+-                            ctx.builder.const_i32(wasm_table_index.to_u16() as i32);
+-                            ctx.builder.const_i32(state_flags.to_u32() as i32);
+-                            ctx.builder.call_fn3_ret("jit_find_cache_entry_in_page");
+-                            ctx.builder.tee_local(target_block);
+-                            ctx.builder.const_i32(0);
+-                            ctx.builder.ge_i32();
+-                            ctx.builder.br_if(main_loop_label);
++                            gen_local_dispatch(
++                                ctx.builder,
++                                main_loop_label,
++                                target_block,
++                                wasm_table_index,
++                                state_flags,
++                            );
+                         }
+-                        else {
+-                            codegen::gen_profiler_stat_increment(ctx.builder, stat::INDIRECT_JUMP);
+-                            codegen::gen_profiler_stat_increment(ctx.builder, stat::INDIRECT_JUMP_NO_ENTRY);
+-                        }
++                        codegen::gen_profiler_stat_increment(ctx.builder, stat::INDIRECT_JUMP_NO_ENTRY);
+                         codegen::gen_debug_track_jit_exit(ctx.builder, block.last_instruction_addr);
+                         ctx.builder.br(ctx.exit_label);
+                     },
